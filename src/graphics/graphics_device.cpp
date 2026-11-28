@@ -163,7 +163,18 @@ Microsoft::WRL::ComPtr<IDWriteTextFormat> GraphicsDevice::CreateTextFormat(
         return format;
     }
     HRESULT result = E_FAIL;
-    if (fontCollection_ != nullptr) {
+    if (fontChoice_ != L"Segoe UI" && fontCollection_ != nullptr) {
+        const wchar_t* familyName = familyName_.empty() ? L"Vazirmatn" : familyName_.c_str();
+        result = dwriteFactory_->CreateTextFormat(
+            familyName, fontCollection_.Get(), DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, size, L"fa-IR", format.ReleaseAndGetAddressOf());
+    }
+    if (FAILED(result) && fontChoice_ == L"Segoe UI") {
+        result = dwriteFactory_->CreateTextFormat(
+            L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, size, L"fa-IR", format.ReleaseAndGetAddressOf());
+    }
+    if (FAILED(result) && fontCollection_ != nullptr) {
         const wchar_t* familyName = familyName_.empty() ? L"Vazirmatn" : familyName_.c_str();
         result = dwriteFactory_->CreateTextFormat(
             familyName, fontCollection_.Get(), DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,

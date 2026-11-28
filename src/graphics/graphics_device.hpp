@@ -41,6 +41,12 @@ public:
         DWRITE_WORD_WRAPPING wrapping,
         DWRITE_PARAGRAPH_ALIGNMENT paragraph = DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
 
+    // "Vazirmatn" selects the embedded font; "Segoe UI" selects the system
+    // font. Any other value falls back to Vazirmatn.
+    void SetFontFamily(const std::wstring& family) { fontChoice_ = family; }
+    // The family name read from the embedded TTF, e.g. "Vazirmatn UI".
+    const std::wstring& EmbeddedFamilyName() const { return familyName_; }
+
 private:
     bool InitGraphics3D();
     bool InitDirect2D();
@@ -56,6 +62,7 @@ private:
     Microsoft::WRL::ComPtr<IDWriteFontCollection1> fontCollection_;
     std::wstring tempFontPath_;
     std::wstring familyName_;
+    std::wstring fontChoice_ = L"Vazirmatn";
 };
 
 }  // namespace segah

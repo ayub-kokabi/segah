@@ -2,7 +2,6 @@
 
 #include <windows.h>
 
-#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -11,18 +10,18 @@
 #include "composition_surface.hpp"
 #include "graphics_device.hpp"
 #include "native_calendar.hpp"
+#include "settings.hpp"
 
 namespace segah {
 
-// A compact milky-white popover that opens with the weekday name (red on
+// A compact, theme-aware popover that opens with the weekday name (red on
 // holidays, with a small "امروز تعطیل است" note below it), followed by the
-// Jalali, Gregorian and Hijri dates and the day's events, and closes with an
-// About row. Every event opens in the default browser: one with its own page
-// goes to that page on time.ir, and one without a page is searched on Google.
-// The day number is set large and centred in the free band on the left, and
-// each event carries a bullet. Rendering is done entirely with Direct2D on a
-// DirectComposition surface owned by the shared GraphicsDevice; the native
-// taskbar is left completely untouched.
+// Jalali, Gregorian and Hijri dates and the day's events. Every event opens in
+// the default browser: one with its own page goes to that page on time.ir, and
+// one without a page is searched on Google. The day number is set large and
+// centred in the free band on the left, and each event carries a bullet.
+// Rendering is done entirely with Direct2D on a DirectComposition surface owned
+// by the shared GraphicsDevice; the native taskbar is left completely untouched.
 class TooltipWindow {
 public:
     TooltipWindow() = default;
@@ -51,8 +50,9 @@ public:
     // card, so a near miss does not close it.
     bool ContainsPoint(POINT point, int tolerance = 0) const;
 
-    // Invoked when the popover's About row is clicked.
-    void SetAboutHandler(std::function<void()> handler) { aboutHandler_ = std::move(handler); }
+    // Applies the user's appearance and content choices. The next Render picks
+    // them up; the caller can hide and reopen the card to apply them at once.
+    void SetSettings(const AppSettings& settings) { settings_ = settings; }
 
 private:
     static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
@@ -100,10 +100,7 @@ private:
     std::vector<LinkHit> links_;
     int hoveredLink_ = -1;
 
-    // The clickable "درباره سه‌گاه" row at the bottom of the card.
-    RECT aboutRect_{};
-    bool hoveredAbout_ = false;
-    std::function<void()> aboutHandler_;
+    AppSettings settings_{};
 
     PopoverContent lastContent_;
     RECT lastClock_{};

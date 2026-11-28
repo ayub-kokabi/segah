@@ -1,16 +1,19 @@
 #include "d2d_paint.hpp"
 
+#include "theme.hpp"
+
 namespace segah {
 
 Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> CreateCardBrush(ID2D1DeviceContext* context,
-                                                                 const D2D1_RECT_F& bodyRect) {
+                                                                 const D2D1_RECT_F& bodyRect,
+                                                                 const ThemeColors& theme) {
     Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> brush;
     if (context == nullptr) {
         return brush;
     }
     const D2D1_GRADIENT_STOP stops[] = {
-        {0.0F, Color(255, 253, 248)},
-        {1.0F, Color(246, 240, 229)},
+        {0.0F, theme.cardTop},
+        {1.0F, theme.cardBottom},
     };
     Microsoft::WRL::ComPtr<ID2D1GradientStopCollection> stopCollection;
     if (FAILED(context->CreateGradientStopCollection(stops, 2, D2D1_GAMMA_2_2,

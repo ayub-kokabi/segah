@@ -4,10 +4,10 @@
 
 #include <vector>
 
-#include "about_window.hpp"
 #include "calendar_service.hpp"
 #include "graphics_device.hpp"
 #include "native_calendar.hpp"
+#include "settings.hpp"
 #include "taskbar_clock_locator.hpp"
 #include "tooltip_window.hpp"
 #include "tray_icon.hpp"
@@ -43,7 +43,7 @@ private:
     void OnPoll();
     void OnTrayEvent(LPARAM lParam);
     void ShowTrayMenu();
-    void ShowAbout();
+    void ShowSettings();
     void AddTrayIcon();
     void ResetHover();
     void DismissForOutsideClick(POINT screenPoint);
@@ -71,7 +71,7 @@ private:
     TaskbarClockLocator locator_;
     CalendarService calendar_;
     TooltipWindow tooltip_;
-    AboutWindow about_;
+    AppSettings settings_{};
 
     // Every taskbar the locator currently sees; placement_ is the one the
     // cursor is on (or the last one it was on), which the popover anchors to.

@@ -12,6 +12,7 @@
 
 #include "d2d_paint.hpp"
 #include "jalali.hpp"
+#include "theme.hpp"
 #include "window_proc.hpp"
 
 namespace segah {
@@ -33,17 +34,6 @@ struct EventLayout {
     std::wstring url;
     std::wstring text;
 };
-
-constexpr wchar_t kAboutRowText[] = L"درباره سه‌گاه";
-
-// Shown when today's page was never downloaded or parsed, so the dates and the
-// events come from the local conversion rather than from time.ir.
-// clang-format off: Persian literals make clang-format's byte-based
-// column count non-idempotent, so this block keeps its manual wrapping.
-constexpr wchar_t kOfflineNote[] =
-    L"داده‌های time.ir دریافت نشده است؛ تاریخ‌ها تقریبی و با دقت کمتر محاسبه "
-    L"شده‌اند.";
-// clang-format on
 
 // An occasion that has no page of its own is searched on Google when it is
 // clicked. The text is Persian, so it is percent-encoded from UTF-8; only the
@@ -133,7 +123,6 @@ void TooltipWindow::Destroy() {
     device_ = nullptr;
     links_.clear();
     hoveredLink_ = -1;
-    hoveredAbout_ = false;
 }
 
 bool TooltipWindow::Render(const PopoverContent& content, const RECT& clock, const RECT& monitor,
@@ -144,61 +133,63 @@ bool TooltipWindow::Render(const PopoverContent& content, const RECT& clock, con
     if (context == nullptr || d2dFactory == nullptr || dwriteFactory == nullptr) {
         return false;
     }
-    scale_ = static_cast<float>(dpi) / 96.0F;
+    const int scalePercent = std::clamp(settings_.scalePercent, 60, 150);
+    scale_ = (static_cast<float>(dpi) / 96.0F) * (static_cast<float>(scalePercent) / 100.0F);
     const float s = scale_;
-    const int margin = std::max(8, static_cast<int>(std::lround(12.0F * s)));
-    const int padding = std::max(11, static_cast<int>(std::lround(15.0F * s)));
-    const int minimumBodyWidth = std::max(220, static_cast<int>(std::lround(248.0F * s)));
-    const int rowHeight = std::max(21, static_cast<int>(std::lround(29.0F * s)));
-    const int arrowWidth = std::max(10, static_cast<int>(std::lround(14.0F * s)));
-    const int arrowHeight = std::max(6, static_cast<int>(std::lround(8.0F * s)));
-    const int radius = std::max(9, static_cast<int>(std::lround(15.0F * s)));
-    const int gap = std::max(4, static_cast<int>(std::lround(6.0F * s)));
-    const int separatorGap = std::max(4, static_cast<int>(std::lround(6.0F * s)));
-    int headerHeight = std::max(19, static_cast<int>(std::lround(26.0F * s)));
-    const int headerGap = std::max(4, static_cast<int>(std::lround(7.0F * s)));
-    const int holidayHeight = std::max(16, static_cast<int>(std::lround(21.0F * s)));
-    const int holidayGap = std::max(2, static_cast<int>(std::lround(3.0F * s)));
+    const int margin = std::max(5, static_cast<int>(std::lround(12.0F * s)));
+    const int padding = std::max(8, static_cast<int>(std::lround(15.0F * s)));
+    const int minimumBodyWidth = std::max(170, static_cast<int>(std::lround(248.0F * s)));
+    const int rowHeight = std::max(16, static_cast<int>(std::lround(29.0F * s)));
+    const int arrowWidth = std::max(8, static_cast<int>(std::lround(14.0F * s)));
+    const int arrowHeight = std::max(4, static_cast<int>(std::lround(8.0F * s)));
+    const int radius = std::max(7, static_cast<int>(std::lround(15.0F * s)));
+    const int gap = std::max(3, static_cast<int>(std::lround(6.0F * s)));
+    const int separatorGap = std::max(3, static_cast<int>(std::lround(6.0F * s)));
+    int headerHeight = std::max(14, static_cast<int>(std::lround(26.0F * s)));
+    const int headerGap = std::max(3, static_cast<int>(std::lround(7.0F * s)));
+    const int holidayHeight = std::max(12, static_cast<int>(std::lround(21.0F * s)));
+    const int holidayGap = std::max(1, static_cast<int>(std::lround(3.0F * s)));
 
     std::vector<DateRow> rows;
-    rows.push_back({ToPersianDigits(FormatDate(content.jalali)), content.jalaliMonthName});
-    rows.push_back({ToPersianDigits(FormatDate(content.gregorian)), content.gregorianMonthName});
-    if (content.hasHijri) {
+    if (settings_.showJalali) {
+        rows.push_back({ToPersianDigits(FormatDate(content.jalali)), content.jalaliMonthName});
+    }
+    if (settings_.showGregorian) {
+        rows.push_back({ToPersianDigits(FormatDate(content.gregorian)), content.gregorianMonthName});
+    }
+    if (settings_.showHijri && content.hasHijri) {
         rows.push_back({ToPersianDigits(FormatDate(content.hijri)), content.hijriMonthName});
+    }
+    if (rows.empty()) {
+        rows.push_back({ToPersianDigits(FormatDate(content.jalali)), content.jalaliMonthName});
     }
 
     const auto dateFormat = device_->CreateTextFormat(
-        16.0F * s, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_READING_DIRECTION_LEFT_TO_RIGHT,
-        DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        std::max(10.0F, 16.0F * s), DWRITE_TEXT_ALIGNMENT_TRAILING,
+        DWRITE_READING_DIRECTION_LEFT_TO_RIGHT, DWRITE_WORD_WRAPPING_NO_WRAP,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     const auto monthFormat = device_->CreateTextFormat(
-        16.0F * s, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
-        DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        std::max(10.0F, 16.0F * s), DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_READING_DIRECTION_RIGHT_TO_LEFT, DWRITE_WORD_WRAPPING_NO_WRAP,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     const auto weekdayFormat = device_->CreateTextFormat(
-        18.0F * s, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
-        DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        std::max(11.0F, 18.0F * s), DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_READING_DIRECTION_RIGHT_TO_LEFT, DWRITE_WORD_WRAPPING_NO_WRAP,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     const auto occasionFormat = device_->CreateTextFormat(
-        12.0F * s, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
-        DWRITE_WORD_WRAPPING_WRAP, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        std::max(8.0F, 12.0F * s), DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_READING_DIRECTION_RIGHT_TO_LEFT, DWRITE_WORD_WRAPPING_WRAP,
+        DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
     const auto holidayFormat = device_->CreateTextFormat(
-        12.5F * s, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
-        DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    // The About row stays on the right, as the rest of the card reads right to
-    // left, but is centred vertically in the band between the separator above it
-    // and the card's bottom edge instead of resting on that edge.
-    const auto aboutFormat = device_->CreateTextFormat(
-        12.5F * s, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
-        DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        std::max(9.0F, 12.5F * s), DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_READING_DIRECTION_RIGHT_TO_LEFT, DWRITE_WORD_WRAPPING_NO_WRAP,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     const auto dayNumberFormat = device_->CreateTextFormat(
-        54.0F * s, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_READING_DIRECTION_LEFT_TO_RIGHT,
-        DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    // The warning under the dates is deliberately quiet: small, brown, and
-    // wrapped over as many lines as it needs.
-    const auto noteFormat = device_->CreateTextFormat(
-        11.5F * s, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
-        DWRITE_WORD_WRAPPING_WRAP, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        std::max(30.0F, 54.0F * s), DWRITE_TEXT_ALIGNMENT_CENTER,
+        DWRITE_READING_DIRECTION_LEFT_TO_RIGHT, DWRITE_WORD_WRAPPING_NO_WRAP,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     if (dateFormat == nullptr || monthFormat == nullptr || weekdayFormat == nullptr ||
-        occasionFormat == nullptr || holidayFormat == nullptr || aboutFormat == nullptr ||
-        dayNumberFormat == nullptr || noteFormat == nullptr) {
+        occasionFormat == nullptr || holidayFormat == nullptr || dayNumberFormat == nullptr) {
         return false;
     }
     // A proportional baseline of 0 puts the first baseline at the layout top,
@@ -225,12 +216,14 @@ bool TooltipWindow::Render(const PopoverContent& content, const RECT& clock, con
     // The card always keeps its full width, so a day without events (offline,
     // no answer from time.ir, nothing listed) does not turn it into a different
     // shape. Only a monitor too narrow for that width pulls it back.
-    const int bulletSpace = std::max(9, static_cast<int>(std::lround(13.0F * s)));
+    const int bulletSpace = std::max(7, static_cast<int>(std::lround(13.0F * s)));
     std::vector<Occasion> events;
-    events.reserve(content.occasions.size());
-    for (const Occasion& occasion : content.occasions) {
-        if (!occasion.text.empty()) {
-            events.push_back(occasion);
+    if (settings_.showOccasions) {
+        events.reserve(content.occasions.size());
+        for (const Occasion& occasion : content.occasions) {
+            if (!occasion.text.empty()) {
+                events.push_back(occasion);
+            }
         }
     }
     const int maximumBodyWidth = std::min(
@@ -238,29 +231,7 @@ bool TooltipWindow::Render(const PopoverContent& content, const RECT& clock, con
         std::max(minimumBodyWidth, static_cast<int>(monitor.right - monitor.left) - (margin * 4)));
     const int bodyWidth = maximumBodyWidth;
 
-    // Without today's answer from time.ir the dates come from the local
-    // conversion, which is only approximate; the card says so above the events
-    // instead of presenting the fallback as the site's data.
-    const int noteGap = std::max(4, static_cast<int>(std::lround(7.0F * s)));
-    int noteHeight = 0;
-    Microsoft::WRL::ComPtr<IDWriteTextLayout> noteLayout;
-    if (!content.fromApi) {
-        const float noteWidth = static_cast<float>(bodyWidth - (padding * 2));
-        if (SUCCEEDED(dwriteFactory->CreateTextLayout(
-                kOfflineNote, static_cast<UINT32>(std::size(kOfflineNote) - 1), noteFormat.Get(),
-                noteWidth, 4096.0F, noteLayout.ReleaseAndGetAddressOf())) &&
-            noteLayout != nullptr) {
-            DWRITE_TEXT_METRICS metrics{};
-            if (SUCCEEDED(noteLayout->GetMetrics(&metrics))) {
-                noteHeight = std::max(1, static_cast<int>(std::ceil(metrics.height + 1.0F)));
-            }
-        }
-        if (noteHeight <= 0) {
-            noteLayout.Reset();
-        }
-    }
-
-    const int eventGap = std::max(2, static_cast<int>(std::lround(3.0F * s)));
+    const int eventGap = std::max(1, static_cast<int>(std::lround(3.0F * s)));
     std::vector<EventLayout> eventLayouts;
     int eventsHeight = 0;
     for (size_t eventIndex = 0; eventIndex < events.size(); ++eventIndex) {
@@ -302,30 +273,16 @@ bool TooltipWindow::Render(const PopoverContent& content, const RECT& clock, con
         eventsHeight += eventGap * static_cast<int>(eventLayouts.size() - 1);
     }
 
-    const int aboutHeight = std::max(20, static_cast<int>(std::lround(26.0F * s)));
-    // The About row closes the card, so it needs a quiet band around it: a wider
-    // gap above its separator, a little air between the separator and the label,
-    // and a real margin below the row instead of ending flush on the bottom edge.
-    const int aboutGap = std::max(8, static_cast<int>(std::lround(14.0F * s)));
-    const int aboutTopGap = std::max(4, static_cast<int>(std::lround(7.0F * s)));
-    const int aboutBottomGap = std::max(6, static_cast<int>(std::lround(12.0F * s)));
-
     int contentHeight = headerHeight + headerGap + (static_cast<int>(rows.size()) * rowHeight);
-    if (content.holiday) {
+    if (settings_.showHoliday && content.holiday) {
         contentHeight += holidayGap + holidayHeight;
     }
-    if (noteLayout != nullptr) {
-        contentHeight += noteGap + noteHeight;
-    }
     if (!eventLayouts.empty()) {
-        // The events sit between the separator and the footer with the same
-        // padding above and below them as the rest of the card.
+        // The events sit below the separator, with the same padding above and
+        // below them as the rest of the card.
         contentHeight += separatorGap + 1 + padding + eventsHeight;
     }
-    // The About row closes the card, with the same breathing room below it as
-    // the rest of the card has at its sides.
-    contentHeight += aboutGap + 1 + aboutTopGap + aboutHeight + aboutBottomGap;
-    int bodyHeight = padding + contentHeight;
+    int bodyHeight = (padding * 2) + contentHeight;
     bodyHeight = std::max(bodyHeight, (padding * 2) + rowHeight);
 
     bodyLeft_ = margin;
@@ -384,9 +341,10 @@ bool TooltipWindow::Render(const PopoverContent& content, const RECT& clock, con
         static_cast<float>(bodyLeft_), static_cast<float>(bodyTop_),
         static_cast<float>(bodyLeft_ + bodyWidth), static_cast<float>(bodyTop_ + bodyHeight));
     const D2D1_ROUNDED_RECT bodyShape = D2D1::RoundedRect(bodyRect, radius_, radius_);
+    const ThemeColors theme = ResolveTheme(settings_);
 
     Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> const bodyBrush =
-        CreateCardBrush(context, bodyRect);
+        CreateCardBrush(context, bodyRect, theme);
     if (bodyBrush == nullptr) {
         context->EndDraw();
         return false;
@@ -400,19 +358,19 @@ bool TooltipWindow::Render(const PopoverContent& content, const RECT& clock, con
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> separatorBrush;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> linkBrush;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> dayNumberBrush;
-    if (FAILED(context->CreateSolidColorBrush(Color(221, 211, 196),
+    if (FAILED(context->CreateSolidColorBrush(theme.border,
                                               borderBrush.ReleaseAndGetAddressOf())) ||
-        FAILED(context->CreateSolidColorBrush(Color(37, 33, 28),
+        FAILED(context->CreateSolidColorBrush(theme.text,
                                               textBrush.ReleaseAndGetAddressOf())) ||
-        FAILED(context->CreateSolidColorBrush(Color(63, 57, 49),
+        FAILED(context->CreateSolidColorBrush(theme.occasion,
                                               occasionBrush.ReleaseAndGetAddressOf())) ||
-        FAILED(context->CreateSolidColorBrush(Color(190, 43, 43),
+        FAILED(context->CreateSolidColorBrush(theme.holiday,
                                               holidayBrush.ReleaseAndGetAddressOf())) ||
-        FAILED(context->CreateSolidColorBrush(Color(231, 223, 211),
+        FAILED(context->CreateSolidColorBrush(theme.separator,
                                               separatorBrush.ReleaseAndGetAddressOf())) ||
-        FAILED(context->CreateSolidColorBrush(Color(150, 94, 42),
+        FAILED(context->CreateSolidColorBrush(theme.link,
                                               linkBrush.ReleaseAndGetAddressOf())) ||
-        FAILED(context->CreateSolidColorBrush(Color(168, 128, 80),
+        FAILED(context->CreateSolidColorBrush(theme.dayNumber,
                                               dayNumberBrush.ReleaseAndGetAddressOf()))) {
         context->EndDraw();
         return false;
@@ -432,7 +390,7 @@ bool TooltipWindow::Render(const PopoverContent& content, const RECT& clock, con
         D2D1::Point2F(static_cast<float>(arrowCenter_), tipY),
     };
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> arrowBrush;
-    const D2D1_COLOR_F arrowColor = above_ ? Color(246, 240, 229) : Color(255, 253, 248);
+    const D2D1_COLOR_F arrowColor = above_ ? theme.arrowBottom : theme.arrowTop;
     if (FAILED(context->CreateSolidColorBrush(arrowColor, arrowBrush.ReleaseAndGetAddressOf()))) {
         context->EndDraw();
         return false;
@@ -495,11 +453,12 @@ bool TooltipWindow::Render(const PopoverContent& content, const RECT& clock, con
             D2D1::RectF(contentLeft, rowTop, right, rowTop + static_cast<float>(headerHeight));
         context->DrawText(content.weekday.c_str(), static_cast<UINT32>(content.weekday.size()),
                           weekdayFormat.Get(), weekdayRect,
-                          content.holiday ? holidayBrush.Get() : textBrush.Get(),
+                          (settings_.showHoliday && content.holiday) ? holidayBrush.Get()
+                                                                     : textBrush.Get(),
                           D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
     }
     rowTop += static_cast<float>(headerHeight);
-    if (content.holiday) {
+    if (settings_.showHoliday && content.holiday) {
         rowTop += static_cast<float>(holidayGap);
         const D2D1_RECT_F holidayRect =
             D2D1::RectF(contentLeft, rowTop, right, rowTop + static_cast<float>(holidayHeight));
@@ -522,14 +481,6 @@ bool TooltipWindow::Render(const PopoverContent& content, const RECT& clock, con
                           monthFormat.Get(), monthRect, textBrush.Get(),
                           D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
         rowTop += static_cast<float>(rowHeight);
-    }
-
-    // The warning closes the date block, right under the last date row.
-    if (noteLayout != nullptr) {
-        rowTop += static_cast<float>(noteGap);
-        context->DrawTextLayout(D2D1::Point2F(left, rowTop), noteLayout.Get(), linkBrush.Get(),
-                                D2D1_DRAW_TEXT_OPTIONS_NONE);
-        rowTop += static_cast<float>(noteHeight);
     }
 
     // The day number lives in the free band on the left. That band runs from
@@ -579,7 +530,8 @@ bool TooltipWindow::Render(const PopoverContent& content, const RECT& clock, con
         dayLayout != nullptr) {
         const float dayTop = blockTop + std::max(0.0F, (rowTop - blockTop - dayTextHeight) * 0.5F);
         context->DrawTextLayout(D2D1::Point2F(left, dayTop), dayLayout.Get(),
-                                content.holiday ? holidayBrush.Get() : dayNumberBrush.Get(),
+                                (settings_.showHoliday && content.holiday) ? holidayBrush.Get()
+                                                                           : dayNumberBrush.Get(),
                                 D2D1_DRAW_TEXT_OPTIONS_NONE);
     }
 
@@ -617,23 +569,6 @@ bool TooltipWindow::Render(const PopoverContent& content, const RECT& clock, con
             rowTop += static_cast<float>(event.height) + static_cast<float>(eventGap);
         }
     }
-
-    rowTop += static_cast<float>(aboutGap);
-    context->DrawLine(D2D1::Point2F(left, rowTop), D2D1::Point2F(right, rowTop),
-                      separatorBrush.Get(), 1.0F);
-    rowTop += 1.0F;
-    rowTop += static_cast<float>(aboutTopGap);
-    const float aboutTextWidth = measureWidth(kAboutRowText, aboutFormat.Get());
-    aboutRect_.right = static_cast<LONG>(right);
-    aboutRect_.left = static_cast<LONG>(right - std::max(1.0F, aboutTextWidth + 2.0F));
-    aboutRect_.top = static_cast<LONG>(rowTop);
-    aboutRect_.bottom = static_cast<LONG>(rowTop + static_cast<float>(aboutHeight));
-    const D2D1_RECT_F aboutTextRect =
-        D2D1::RectF(left, rowTop, right, rowTop + static_cast<float>(aboutHeight));
-    context->DrawText(kAboutRowText, static_cast<UINT32>(std::size(kAboutRowText) - 1),
-                      aboutFormat.Get(), aboutTextRect,
-                      hoveredAbout_ ? holidayBrush.Get() : linkBrush.Get(),
-                      D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
 
     if (hoveredLink_ >= static_cast<int>(links_.size())) {
         hoveredLink_ = -1;
@@ -676,28 +611,15 @@ int TooltipWindow::HitTestLink(POINT screenPoint) const {
 
 void TooltipWindow::HandleMouseMove(POINT screenPoint) {
     const int hit = HitTestLink(screenPoint);
-    POINT point = screenPoint;
-    const bool overAbout = window_ != nullptr && ScreenToClient(window_, &point) != FALSE &&
-                           PtInRect(&aboutRect_, point) != FALSE;
-    if (hit != hoveredLink_ || overAbout != hoveredAbout_) {
+    if (hit != hoveredLink_) {
         hoveredLink_ = hit;
-        hoveredAbout_ = overAbout;
         Refresh();
     }
 
-    SetCursor(LoadCursorW(nullptr, (hit >= 0 || overAbout) ? IDC_HAND : IDC_ARROW));
+    SetCursor(LoadCursorW(nullptr, hit >= 0 ? IDC_HAND : IDC_ARROW));
 }
 
 void TooltipWindow::HandleClick(POINT screenPoint) {
-    if (window_ != nullptr) {
-        POINT point = screenPoint;
-        if (ScreenToClient(window_, &point) != FALSE && PtInRect(&aboutRect_, point) != FALSE) {
-            if (aboutHandler_) {
-                aboutHandler_();
-            }
-            return;
-        }
-    }
     const int hit = HitTestLink(screenPoint);
     if (hit < 0 || static_cast<size_t>(hit) >= links_.size()) {
         return;
@@ -771,9 +693,8 @@ LRESULT TooltipWindow::HandleMessage(HWND window, UINT message, WPARAM wParam, L
         case WM_RBUTTONUP:
             return 0;
         case WM_MOUSELEAVE:
-            if (hoveredLink_ >= 0 || hoveredAbout_) {
+            if (hoveredLink_ >= 0) {
                 hoveredLink_ = -1;
-                hoveredAbout_ = false;
                 Refresh();
             }
             return 0;
@@ -808,7 +729,6 @@ bool TooltipWindow::Show(const PopoverContent& content, const RECT& clock, const
     lastMonitor_ = monitor;
     lastDpi_ = dpi;
     hoveredLink_ = -1;
-    hoveredAbout_ = false;
     if (!Render(content, clock, monitor, dpi)) {
         return false;
     }
@@ -850,7 +770,6 @@ void TooltipWindow::Hide() {
         return;
     }
     hoveredLink_ = -1;
-    hoveredAbout_ = false;
     motion_.BeginHide(motion_.alpha(), slideDistance_, above_ ? 1 : -1);
     StartAnimationTimer();
 }
@@ -858,7 +777,6 @@ void TooltipWindow::Hide() {
 void TooltipWindow::HideNow() {
     StopAnimationTimer();
     hoveredLink_ = -1;
-    hoveredAbout_ = false;
     motion_.HideNow();
     if (window_ != nullptr) {
         ShowWindow(window_, SW_HIDE);

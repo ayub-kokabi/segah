@@ -53,7 +53,7 @@ target("segah")
 
     add_syslinks("user32", "gdi32", "d2d1", "dwrite", "d3d11", "dxgi", "dcomp",
                  "dwmapi", "shell32", "shlwapi", "ole32", "oleaut32", "uuid",
-                 "uiautomationcore", "winhttp", "advapi32", "comctl32")
+                 "uiautomationcore", "winhttp", "advapi32", "comctl32", "uxtheme")
 target_end()
 
 target("setup")

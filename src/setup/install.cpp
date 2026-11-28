@@ -197,6 +197,20 @@ bool SetRegistryString(const wchar_t* keyPath, const wchar_t* valueName,
     return status == ERROR_SUCCESS;
 }
 
+bool RegistryDwordExists(const wchar_t* keyPath, const wchar_t* valueName) {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, keyPath, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD value = 0;
+    DWORD bytes = sizeof(value);
+    DWORD type = 0;
+    const LONG status = RegQueryValueExW(key, valueName, nullptr, &type,
+                                         reinterpret_cast<BYTE*>(&value), &bytes);
+    RegCloseKey(key);
+    return status == ERROR_SUCCESS && type == REG_DWORD && bytes == sizeof(value);
+}
+
 bool SetRegistryDword(const wchar_t* keyPath, const wchar_t* valueName, DWORD value) {
     HKEY key = nullptr;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, keyPath, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key,
@@ -321,9 +335,13 @@ bool Install(HINSTANCE instance, const ProgressCallback& progress) {
     tail();
 
     // Start with Windows: same Run value the app's tray menu manages, plus the
-    // app's own preference flag so it does not remove the entry on next launch.
-    SetRegistryString(kRunKeyPath, kRunValueName, Quoted(appExe));
-    SetRegistryDword(kSettingsKeyPath, kStartAtLogonValue, 1);
+    // app's own preference flag. Only a first install writes these; an upgrade
+    // must keep a user's later "off" choice, and the app reconciles the Run key
+    // from the stored preference on its next launch.
+    if (!RegistryDwordExists(kSettingsKeyPath, kStartAtLogonValue)) {
+        SetRegistryString(kRunKeyPath, kRunValueName, Quoted(appExe));
+        SetRegistryDword(kSettingsKeyPath, kStartAtLogonValue, 1);
+    }
     tail();
 
     // Uninstall registration. The uninstaller is the setup exe copied into the

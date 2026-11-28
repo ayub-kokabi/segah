@@ -1,7 +1,5 @@
 #include "clock_app.hpp"
 
-#include <winreg.h>
-
 #include <algorithm>
 #include <cwchar>
 #include <iterator>
@@ -9,104 +7,13 @@
 
 #include "app_messages.hpp"
 #include "resource_ids.hpp"
+#include "settings_window.hpp"
 #include "window_proc.hpp"
 
 namespace segah {
 namespace {
 
 constexpr wchar_t kMessageWindowClass[] = L"SegahMessageWindow";
-
-// Run-at-logon entry that the tray menu toggles. It lives in the current user's
-// own Run key, so it never needs elevation and is easy to remove again.
-constexpr wchar_t kRunKeyPath[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-constexpr wchar_t kRunValueName[] = L"Segah";
-
-std::wstring QuotedExecutablePath() {
-    wchar_t buffer[MAX_PATH * 2]{};
-    const DWORD length = GetModuleFileNameW(nullptr, buffer, static_cast<DWORD>(std::size(buffer)));
-    if (length == 0 || length >= std::size(buffer)) {
-        return {};
-    }
-    return L"\"" + std::wstring(buffer, length) + L"\"";
-}
-
-bool StartupEntryEnabled() {
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKeyPath, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) {
-        return false;
-    }
-    wchar_t value[1024]{};
-    DWORD bytes = sizeof(value);
-    DWORD type = 0;
-    const LONG status = RegQueryValueExW(key, kRunValueName, nullptr, &type,
-                                         reinterpret_cast<BYTE*>(value), &bytes);
-    RegCloseKey(key);
-    if (status != ERROR_SUCCESS || type != REG_SZ) {
-        return false;
-    }
-    const std::wstring command = QuotedExecutablePath();
-    return !command.empty() && command == value;
-}
-
-bool SetStartupEntry(bool enabled) {
-    HKEY key = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKeyPath, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key,
-                        nullptr) != ERROR_SUCCESS) {
-        return false;
-    }
-    LONG status = ERROR_SUCCESS;
-    const std::wstring command = QuotedExecutablePath();
-    if (!enabled) {
-        status = RegDeleteValueW(key, kRunValueName);
-        if (status == ERROR_FILE_NOT_FOUND) {
-            status = ERROR_SUCCESS;
-        }
-    } else if (command.empty()) {
-        status = ERROR_INVALID_PARAMETER;
-    } else {
-        status = RegSetValueExW(key, kRunValueName, 0, REG_SZ,
-                                reinterpret_cast<const BYTE*>(command.c_str()),
-                                static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t)));
-    }
-    RegCloseKey(key);
-    return status == ERROR_SUCCESS;
-}
-
-// Running at logon is on unless the user turns it off, so a fresh copy starts
-// itself with Windows. The choice is remembered separately from the Run entry,
-// otherwise an unchecked menu item would silently come back on the next launch.
-constexpr wchar_t kSettingsKeyPath[] = L"Software\\AyubSoftware\\Segah";
-constexpr wchar_t kStartAtLogonValue[] = L"StartAtLogon";
-
-bool StartAtLogonPreferred() {
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, kSettingsKeyPath, 0, KEY_QUERY_VALUE, &key) !=
-        ERROR_SUCCESS) {
-        return true;
-    }
-    DWORD value = 0;
-    DWORD bytes = sizeof(value);
-    DWORD type = 0;
-    const LONG status = RegQueryValueExW(key, kStartAtLogonValue, nullptr, &type,
-                                         reinterpret_cast<BYTE*>(&value), &bytes);
-    RegCloseKey(key);
-    if (status != ERROR_SUCCESS || type != REG_DWORD || bytes != sizeof(value)) {
-        return true;
-    }
-    return value != 0;
-}
-
-void RememberStartAtLogon(bool enabled) {
-    HKEY key = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsKeyPath, 0, nullptr, 0, KEY_SET_VALUE, nullptr,
-                        &key, nullptr) != ERROR_SUCCESS) {
-        return;
-    }
-    const DWORD value = enabled ? 1 : 0;
-    RegSetValueExW(key, kStartAtLogonValue, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value),
-                   sizeof(value));
-    RegCloseKey(key);
-}
 
 bool SameOccasions(const std::vector<Occasion>& a, const std::vector<Occasion>& b) {
     if (a.size() != b.size()) {
@@ -233,25 +140,23 @@ bool ClockApp::Initialize() {
 
     taskbarCreatedMessage_ = RegisterWindowMessageW(L"TaskbarCreated");
 
+    settings_ = LoadSettings();
     if (!CreateMessageWindow()) {
         return false;
     }
     if (!graphics_.Initialize(instance_)) {
         return false;
     }
+    graphics_.SetFontFamily(settings_.fontFamily == L"Segoe UI" ? L"Segoe UI"
+                                                               : graphics_.EmbeddedFamilyName());
     if (!tooltip_.Create(graphics_, instance_)) {
         return false;
     }
-    tooltip_.SetAboutHandler([this] { ShowAbout(); });
-    if (!about_.Create(graphics_, instance_)) {
-        return false;
-    }
+    tooltip_.SetSettings(settings_);
 
-    // The tray toggle starts out checked, so a fresh copy registers itself for
-    // logon; an earlier "off" choice is respected and never re-enabled here.
-    if (StartAtLogonPreferred()) {
-        SetStartupEntry(true);
-    }
+    // Respect the user's remembered preference. The setup program writes the
+    // value only when it is missing, so an upgrade never turns it back on.
+    SetStartupEntry(settings_.startAtLogon);
 
     locator_.Start();
     calendar_.Start();
@@ -321,7 +226,6 @@ void ClockApp::Shutdown() {
     }
 
     tooltip_.Destroy();
-    about_.Destroy();
     graphics_.Shutdown();
     calendar_.Stop();
     locator_.Stop();
@@ -351,8 +255,8 @@ LRESULT ClockApp::HandleMessage(HWND window, UINT message, WPARAM wParam, LPARAM
             return 0;
         case WM_COMMAND:
             switch (LOWORD(wParam)) {
-                case kTrayAboutCommand:
-                    ShowAbout();
+                case kTraySettingsCommand:
+                    ShowSettings();
                     break;
                 case kTrayExitCommand:
                     Shutdown();
@@ -374,9 +278,16 @@ LRESULT ClockApp::HandleMessage(HWND window, UINT message, WPARAM wParam, LPARAM
                 Shutdown();
             }
             return 0;
+        case WM_SETTINGCHANGE:
+            if (lParam != 0 &&
+                wcscmp(reinterpret_cast<const wchar_t*>(lParam), L"ImmersiveColorSet") == 0) {
+                tooltip_.HideNow();
+                hasShownContent_ = false;
+            }
+            ResetHover();
+            return 0;
         case WM_TIMECHANGE:
         case WM_DISPLAYCHANGE:
-        case WM_SETTINGCHANGE:
         case WM_DPICHANGED:
             ResetHover();
             return 0;
@@ -424,7 +335,6 @@ void ClockApp::OnPoll() {
     if (now - lastTopMostTick_ >= kTopMostReassertIntervalMs) {
         lastTopMostTick_ = now;
         tooltip_.EnsureTopMost();
-        about_.EnsureTopMost();
     }
 
     placements_ = locator_.Placements();
@@ -472,19 +382,6 @@ void ClockApp::OnPoll() {
 
     RefreshPopoverContent(calendar_.Snapshot());
 
-    // While the About card is up it owns the screen: the calendar popover goes
-    // away at once, without its closing animation, and stays away until the user
-    // comes back, instead of lingering beside or behind the About card.
-    RECT aboutRect{};
-    if (about_.ScreenRect(aboutRect)) {
-        if (hovering_ || tooltip_.IsVisible()) {
-            hovering_ = false;
-            hasShownContent_ = false;
-            tooltip_.HideNow();
-        }
-        return;
-    }
-
     // First run after install: keep the popover on screen until the user
     // clicks outside or moves onto the clock, where normal hover takes over.
     if (revealOnStart_ && haveCursor && placement_.valid && CursorOverClock(placement_, cursor)) {
@@ -515,19 +412,11 @@ void ClockApp::OnPoll() {
 
     const PopoverContent& content = popoverContent_;
     const bool overClock = CursorOverClock(placement_, cursor);
-    // The card stays open while the pointer travels from the clock to one of
-    // the events, so its links can be clicked without the popover vanishing.
-    // It also forgives a near miss: within a short distance of the card or of
-    // the About card the popover waits, and only a clear move away closes it.
-    const int dpi = placement_.dpi != 0 ? static_cast<int>(placement_.dpi) : 96;
-    const int proximity = std::max(10, ((34 * dpi) + 48) / 96);
-    const auto nearRect = [proximity](RECT rect, POINT point) {
-        InflateRect(&rect, proximity, proximity);
-        return PtInRect(&rect, point) != FALSE;
-    };
-    const bool overPopover = tooltip_.IsVisible() && tooltip_.ContainsPoint(cursor, proximity);
-    const bool nearAbout = about_.ScreenRect(aboutRect) && nearRect(aboutRect, cursor);
-    if (!overClock && !overPopover && !nearAbout) {
+    // The card only survives while the pointer is on the clock or on the card
+    // itself. Moving away from the clock onto the empty part of the taskbar
+    // must close it at once instead of keeping a wide, invisible hit zone.
+    const bool overPopover = tooltip_.IsVisible() && tooltip_.ContainsPoint(cursor);
+    if (!overClock && !overPopover) {
         clickSuppressed_ = false;
         ResetHover();
         return;
@@ -560,8 +449,10 @@ void ClockApp::OnPoll() {
     }
 
     // A click on the date belongs to Windows, so a pointer that is only passing
-    // over it should not open the card. Require a short steady hover first.
-    if (!tooltip_.IsVisible() && now - hoverSinceTick_ < kPopoverHoverDelayMs) {
+    // over it should not open the card. Require a steady hover first; the user
+    // chooses how long that is in the settings window.
+    const ULONGLONG hoverDelay = static_cast<ULONGLONG>(settings_.hoverDelayMs);
+    if (!tooltip_.IsVisible() && now - hoverSinceTick_ < hoverDelay) {
         return;
     }
 
@@ -647,29 +538,21 @@ LRESULT CALLBACK ClockApp::MouseHookProc(int code, WPARAM wParam, LPARAM lParam)
     return CallNextHookEx(nullptr, code, wParam, lParam);
 }
 
-// A click outside every card closes them all at once: the popover leaves the
-// screen without its closing animation and the About card is hidden, so the
-// window that was just clicked is never left with a lingering topmost card in
-// front of it. A click inside a card belongs to that card, so its links and
-// buttons keep working.
+// A click outside the card closes it at once: the popover leaves the screen
+// without its closing animation, so the window that was just clicked is never
+// left with a lingering topmost card in front of it. A click inside the card
+// belongs to it, so its links keep working.
 void ClockApp::DismissForOutsideClick(POINT screenPoint) {
     if (shuttingDown_) {
         return;
     }
-    const bool popoverOpen = tooltip_.IsVisible();
-    RECT aboutRect{};
-    const bool aboutOpen = about_.ScreenRect(aboutRect);
-    if (!popoverOpen && !aboutOpen) {
+    if (!tooltip_.IsVisible()) {
         return;
     }
-    if (popoverOpen && tooltip_.ContainsPoint(screenPoint)) {
-        return;
-    }
-    if (aboutOpen && PtInRect(&aboutRect, screenPoint) != FALSE) {
+    if (tooltip_.ContainsPoint(screenPoint)) {
         return;
     }
     tooltip_.HideNow();
-    about_.Hide();
     revealOnStart_ = false;
     ResetHover();
 }
@@ -731,13 +614,11 @@ void ClockApp::ShowTrayMenu() {
         menuOpen_ = false;
         return;
     }
-    // "Exit" is English, so a leading left-to-right mark keeps it readable in
-    // the right-to-left menu instead of letting the label flip.
+    AppendMenuW(menu, MF_STRING, kTraySettingsCommand, L"تنظیمات…");
     AppendMenuW(menu, MF_STRING | (StartupEntryEnabled() ? MF_CHECKED : MF_UNCHECKED),
-                kTrayStartupCommand, L"\u200EStart with Windows");
-    AppendMenuW(menu, MF_STRING, kTrayAboutCommand, L"\u200EAbout");
+                kTrayStartupCommand, L"اجرای خودکار همراه با ویندوز");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kTrayExitCommand, L"\u200EExit");
+    AppendMenuW(menu, MF_STRING, kTrayExitCommand, L"خروج");
 
     POINT cursor{};
     GetCursorPos(&cursor);
@@ -754,47 +635,34 @@ void ClockApp::ShowTrayMenu() {
 
     menuOpen_ = false;
     if (command == kTrayStartupCommand) {
-        const bool enabled = !StartupEntryEnabled();
-        SetStartupEntry(enabled);
-        RememberStartAtLogon(enabled);
-    } else if (command == kTrayAboutCommand) {
-        ShowAbout();
+        settings_.startAtLogon = !StartupEntryEnabled();
+        SaveSettings(settings_);
+    } else if (command == kTraySettingsCommand) {
+        ShowSettings();
     } else if (command == kTrayExitCommand) {
         Shutdown();
     }
 }
 
-void ClockApp::ShowAbout() {
+void ClockApp::ShowSettings() {
     if (shuttingDown_ || window_ == nullptr) {
         return;
     }
     ResetHover();
-    // The About card is about to appear, so the popover must not be seen any
-    // longer: it leaves the screen at once instead of fading out behind it.
     tooltip_.HideNow();
+    hasShownContent_ = false;
 
-    const ClockPlacement& placement = PreferredPlacement();
-    RECT anchor = placement.clock;
-    RECT monitor = placement.monitor;
-    UINT dpi = placement.dpi;
-    if (!placement.valid) {
-        POINT cursor{};
-        GetCursorPos(&cursor);
-        HMONITOR handle = MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY);
-        MONITORINFO info{};
-        info.cbSize = sizeof(info);
-        if (handle != nullptr && (GetMonitorInfoW(handle, &info) != 0)) {
-            monitor = info.rcMonitor;
-            anchor = RECT{
-                info.rcWork.right - 200,
-                info.rcWork.bottom - 40,
-                info.rcWork.right,
-                info.rcWork.bottom,
-            };
-        }
-        dpi = GetDpiForSystem();
+    AppSettings updated;
+    if (!ShowSettingsDialog(window_, instance_, settings_, updated,
+                            graphics_.EmbeddedFamilyName())) {
+        return;
     }
-    about_.Show(window_, anchor, monitor, dpi);
+    settings_ = updated;
+    SaveSettings(settings_);
+    graphics_.SetFontFamily(settings_.fontFamily == L"Segoe UI" ? L"Segoe UI"
+                                                               : graphics_.EmbeddedFamilyName());
+    tooltip_.SetSettings(settings_);
+    ResetHover();
 }
 
 }  // namespace segah

@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cwctype>
 #include <memory>
 #include <mutex>
@@ -759,9 +760,11 @@ struct HandleCloser {
 
 using WinHttpHandle = std::unique_ptr<void, HandleCloser>;
 
-// time.ir renders the whole day (date boxes and events) into the HTML, so the
-// page is fetched instead of the JSON API the app used before.
-bool HttpGetToday(std::string& body) {
+// A small HTTPS GET used for both sources. Time.ir is asked first; when it is
+// blocked, unreachable or answers with something unexpected, the same helper
+// reaches the foreign JSON service that may be available through a VPN.
+bool HttpGetUrl(const wchar_t* host, const wchar_t* path, const wchar_t* accept,
+                std::string& body) {
     WinHttpHandle const session(WinHttpOpen(
         L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
         L"Chrome/131.0.0.0 Safari/537.36",
@@ -772,23 +775,22 @@ bool HttpGetToday(std::string& body) {
     WinHttpSetTimeouts(session.get(), 4000, 4000, 6000, 10000);
 
     WinHttpHandle const connection(
-        WinHttpConnect(session.get(), L"www.time.ir", INTERNET_DEFAULT_HTTPS_PORT, 0));
+        WinHttpConnect(session.get(), host, INTERNET_DEFAULT_HTTPS_PORT, 0));
     if (!connection) {
         return false;
     }
-    WinHttpHandle const request(WinHttpOpenRequest(connection.get(), L"GET", L"/today", nullptr,
+    WinHttpHandle const request(WinHttpOpenRequest(connection.get(), L"GET", path, nullptr,
                                                    WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                                                    WINHTTP_FLAG_SECURE));
     if (!request) {
         return false;
     }
 
-    const wchar_t headers[] =
-        L"Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n"
-        L"Accept-Encoding: identity\r\n"
-        L"Accept-Language: fa-IR,fa;q=0.9,en;q=0.8\r\n";
-    if ((WinHttpSendRequest(request.get(), headers, static_cast<DWORD>(-1), WINHTTP_NO_REQUEST_DATA,
-                            0, 0, 0) == 0) ||
+    std::wstring headers = L"Accept: ";
+    headers += accept;
+    headers += L"\r\nAccept-Encoding: identity\r\nAccept-Language: fa-IR,fa;q=0.9,en;q=0.8\r\n";
+    if ((WinHttpSendRequest(request.get(), headers.c_str(), static_cast<DWORD>(-1),
+                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0) == 0) ||
         (WinHttpReceiveResponse(request.get(), nullptr) == 0)) {
         return false;
     }
@@ -824,15 +826,39 @@ bool HttpGetToday(std::string& body) {
     return !body.empty();
 }
 
+// time.ir renders the whole day (date boxes and events) into the HTML, so the
+// page is fetched instead of the JSON API the app used before.
+bool HttpGetToday(std::string& body) {
+    return HttpGetUrl(L"www.time.ir", L"/today",
+                      L"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", body);
+}
+
+bool ParseAladhanJson(const std::string& body, const Date& requested, CalendarSnapshot& out);
+
 bool FetchToday(const Date& requested, CalendarSnapshot& out, std::string& body) {
-    if (!HttpGetToday(body)) {
-        return false;
+    // 1. The Iranian source: it has the day's dates and its Persian occasions.
+    if (HttpGetToday(body)) {
+        wstring html;
+        if (Utf8ToWide(body, html) && ParseTodayPage(html, requested, out)) {
+            return true;
+        }
     }
-    wstring html;
-    if (!Utf8ToWide(body, html)) {
-        return false;
+
+    // 2. A foreign JSON source, reachable through a VPN when time.ir is blocked.
+    // It supplies accurate Gregorian and Hijri dates, but no Iranian occasions.
+    SYSTEMTIME localTime{};
+    GetLocalTime(&localTime);
+    wchar_t path[96]{};
+    if (swprintf_s(path, L"/v1/gToH?date=%02u-%02u-%04u", localTime.wMonth, localTime.wDay,
+                   localTime.wYear) > 0) {
+        if (HttpGetUrl(L"api.aladhan.com", path, L"application/json", body) &&
+            ParseAladhanJson(body, requested, out)) {
+            return true;
+        }
     }
-    return ParseTodayPage(html, requested, out);
+
+    // 3. The caller keeps the locally calculated dates when both sources fail.
+    return false;
 }
 
 // The day's data never changes while the date stays the same, so the parsed
@@ -1295,6 +1321,80 @@ std::string EncodeSnapshotJson(const CalendarSnapshot& snapshot) {
 
 bool PlausibleDate(const Date& date) {
     return date.year > 0 && date.month >= 1 && date.month <= 12 && date.day >= 1 && date.day <= 31;
+}
+
+bool ParseDashedDate(std::wstring_view text, Date& date) {
+    int values[3]{};
+    int part = 0;
+    int current = 0;
+    bool haveDigit = false;
+    for (const wchar_t character : text) {
+        if (character >= L'0' && character <= L'9') {
+            current = (current * 10) + static_cast<int>(character - L'0');
+            haveDigit = true;
+            continue;
+        }
+        if (character == L'-' || character == L'/') {
+            if (!haveDigit || part >= 2) {
+                return false;
+            }
+            values[part++] = current;
+            current = 0;
+            haveDigit = false;
+            continue;
+        }
+        return false;
+    }
+    if (!haveDigit) {
+        return false;
+    }
+    values[part++] = current;
+    if (part != 3) {
+        return false;
+    }
+    date = Date{values[2], values[1], values[0]};
+    return PlausibleDate(date);
+}
+
+bool ReadAladhanDate(const JsonValue* object, Date& date) {
+    if (object == nullptr || object->kind != JsonValue::Kind::Object) {
+        return false;
+    }
+    const JsonValue* value = object->Find(L"date");
+    return value != nullptr && value->kind == JsonValue::Kind::String &&
+           ParseDashedDate(value->string, date);
+}
+
+// The fallback service returns the Gregorian and Hijri dates for the same
+// physical day. The Jalali date is derived locally from the Gregorian one, so
+// no foreign conversion table is needed.
+bool ParseAladhanJson(const std::string& body, const Date& requested, CalendarSnapshot& out) {
+    JsonReader reader(body);
+    JsonValue root;
+    if (!reader.Read(root) || root.kind != JsonValue::Kind::Object) {
+        return false;
+    }
+    const JsonValue* data = root.Find(L"data");
+    if (data == nullptr || data->kind != JsonValue::Kind::Object) {
+        return false;
+    }
+
+    CalendarSnapshot snapshot;
+    if (!ReadAladhanDate(data->Find(L"gregorian"), snapshot.gregorian) ||
+        !ReadAladhanDate(data->Find(L"hijri"), snapshot.hijri)) {
+        return false;
+    }
+    if (!PlausibleDate(snapshot.gregorian)) {
+        return false;
+    }
+    snapshot.jalali = GregorianToJalali(snapshot.gregorian.year, snapshot.gregorian.month,
+                                        snapshot.gregorian.day);
+    if (!PlausibleDate(snapshot.jalali)) {
+        snapshot.jalali = requested;
+    }
+    snapshot.valid = true;
+    out = std::move(snapshot);
+    return true;
 }
 
 bool DecodeSnapshotJson(const JsonValue& root, CalendarSnapshot& out) {
