@@ -22,6 +22,7 @@ public:
 
     bool Show(const PopoverContent& content, NSRect anchorScreenRect, NSScreen* screen);
     bool Update(const PopoverContent& content, NSRect anchorScreenRect, NSScreen* screen);
+    void RefreshAppearance();
     void Hide();
     void HideNow();
 
@@ -36,6 +37,7 @@ private:
                             NSScreen* screen);
 
     SegahPanel* panel_ = nil;
+    NSVisualEffectView* effectView_ = nil;
     SegahPopoverView* view_ = nil;
     CardAnimator animator_;
     NSRect targetFrame_ = NSZeroRect;

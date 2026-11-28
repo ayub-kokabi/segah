@@ -29,6 +29,7 @@ constexpr CGFloat kHoverProximityPoints = 34.0;
 - (void)mouseEntered:(NSEvent*)event;
 - (void)mouseExited:(NSEvent*)event;
 - (void)onDayOrClockChange:(NSNotification*)notification;
+- (void)onAppearanceChange:(NSNotification*)notification;
 - (void)onToggleStartAtLogin:(id)sender;
 - (void)onToggleOpenOnHover:(id)sender;
 - (void)onSelectStyleDate:(id)sender;
@@ -78,6 +79,13 @@ constexpr CGFloat kHoverProximityPoints = 34.0;
     (void)notification;
     if (_owner != nullptr) {
         _owner->HandleDayOrClockChange();
+    }
+}
+
+- (void)onAppearanceChange:(NSNotification*)notification {
+    (void)notification;
+    if (_owner != nullptr) {
+        _owner->HandleAppearanceChange();
     }
 }
 
@@ -223,6 +231,20 @@ bool StatusBarController::Start() {
                selector:@selector(onDayOrClockChange:)
                    name:NSSystemClockDidChangeNotification
                  object:nil];
+    [center addObserver:proxy_
+               selector:@selector(onAppearanceChange:)
+                   name:NSSystemColorsDidChangeNotification
+                 object:nil];
+    [[NSDistributedNotificationCenter defaultCenter]
+        addObserver:proxy_
+           selector:@selector(onAppearanceChange:)
+               name:@"AppleInterfaceThemeChangedNotification"
+             object:nil];
+    [[NSDistributedNotificationCenter defaultCenter]
+        addObserver:proxy_
+           selector:@selector(onAppearanceChange:)
+               name:@"AppleColorPreferencesChangedNotification"
+             object:nil];
     [[[NSWorkspace sharedWorkspace] notificationCenter]
         addObserver:proxy_
            selector:@selector(onDayOrClockChange:)
@@ -266,6 +288,7 @@ void StatusBarController::Stop() {
 
     if (proxy_ != nil) {
         [[NSNotificationCenter defaultCenter] removeObserver:proxy_];
+        [[NSDistributedNotificationCenter defaultCenter] removeObserver:proxy_];
         [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:proxy_];
         if (statusItem_ != nil && statusItem_.button != nil && buttonTrackingArea_ != nil) {
             [statusItem_.button removeTrackingArea:buttonTrackingArea_];
@@ -335,6 +358,12 @@ void StatusBarController::RefreshContentAndViews() {
 void StatusBarController::HandleDayOrClockChange() {
     calendar_.RequestToday();
     RefreshContentAndViews();
+}
+
+void StatusBarController::HandleAppearanceChange() {
+    popover_.RefreshAppearance();
+    about_.RefreshAppearance();
+    UpdateStatusItemAppearance();
 }
 
 void StatusBarController::HandleStatusButtonClick() {

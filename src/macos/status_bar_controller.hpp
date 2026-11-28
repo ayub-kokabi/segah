@@ -37,6 +37,7 @@ public:
     void HandleStatusButtonMouseEntered();
     void HandleStatusButtonMouseExited();
     void HandleDayOrClockChange();
+    void HandleAppearanceChange();
     void ToggleStartAtLogin();
     void ToggleOpenOnHover();
     void SetMenuBarStyle(MenuBarStyle style);

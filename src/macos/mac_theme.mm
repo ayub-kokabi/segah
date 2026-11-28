@@ -2,6 +2,7 @@
 
 #import <CoreText/CoreText.h>
 
+#include <algorithm>
 #include <mutex>
 #include <string>
 
@@ -35,6 +36,73 @@ NSURL* LocateBundledFontURL() {
         }
     }
     return nil;
+}
+
+NSColor* ColorRGB(int r, int g, int b, CGFloat alpha = 1.0) {
+    return [NSColor colorWithSRGBRed:static_cast<CGFloat>(r) / 255.0
+                               green:static_cast<CGFloat>(g) / 255.0
+                                blue:static_cast<CGFloat>(b) / 255.0
+                               alpha:alpha];
+}
+
+NSColor* ResolveSystemAccentSRGB(NSAppearance* appearance) {
+    __block NSColor* resolved = nil;
+    NSAppearance* active = appearance != nil ? appearance : NSApp.effectiveAppearance;
+    if (active != nil) {
+        [active performAsCurrentDrawingAppearance:^{
+            resolved = [[NSColor controlAccentColor]
+                colorUsingColorSpace:[NSColorSpace sRGBColorSpace]];
+        }];
+    }
+    if (resolved == nil) {
+        resolved = [[NSColor controlAccentColor] colorUsingColorSpace:[NSColorSpace sRGBColorSpace]];
+    }
+    if (resolved == nil) {
+        // Fallback to Segah's signature warm amber when system accent cannot be resolved.
+        resolved = ColorRGB(168, 128, 80);
+    }
+    return resolved;
+}
+
+NSColor* BlendSRGB(NSColor* base, NSColor* tint, CGFloat fraction, CGFloat alpha) {
+    NSColor* b = [base colorUsingColorSpace:[NSColorSpace sRGBColorSpace]];
+    NSColor* t = [tint colorUsingColorSpace:[NSColorSpace sRGBColorSpace]];
+    if (b == nil || t == nil) {
+        return [base colorWithAlphaComponent:alpha];
+    }
+    const CGFloat f = std::clamp<CGFloat>(fraction, 0.0, 1.0);
+    const CGFloat r = (b.redComponent * (1.0 - f)) + (t.redComponent * f);
+    const CGFloat g = (b.greenComponent * (1.0 - f)) + (t.greenComponent * f);
+    const CGFloat bl = (b.blueComponent * (1.0 - f)) + (t.blueComponent * f);
+    return [NSColor colorWithSRGBRed:r green:g blue:bl alpha:alpha];
+}
+
+// Adjusts macOS's system accent color so links and the large day number stay
+// legible and balanced in both Light Mode and Dark Mode (even for yellow or
+// graphite desktop accents).
+NSColor* AdaptiveAccentTextColor(NSColor* accent, bool dark, CGFloat alpha = 1.0) {
+    NSColor* srgb = [accent colorUsingColorSpace:[NSColorSpace sRGBColorSpace]];
+    if (srgb == nil) {
+        return dark ? ColorRGB(218, 174, 118, alpha) : ColorRGB(150, 94, 42, alpha);
+    }
+    CGFloat h = 0.0;
+    CGFloat s = 0.0;
+    CGFloat b = 0.0;
+    CGFloat a = 1.0;
+    [srgb getHue:&h saturation:&s brightness:&b alpha:&a];
+
+    if (dark) {
+        b = std::max<CGFloat>(b, 0.96);
+        if (s > 0.12) {
+            s = std::clamp<CGFloat>(s, 0.36, 0.64);
+        }
+    } else {
+        b = std::min<CGFloat>(b, 0.62);
+        if (s > 0.15) {
+            s = std::clamp<CGFloat>(s, 0.48, 0.88);
+        }
+    }
+    return [NSColor colorWithHue:h saturation:s brightness:b alpha:alpha];
 }
 
 }  // namespace
@@ -84,63 +152,59 @@ NSFont* VazirmatnFont(CGFloat size) {
     return [NSFont systemFontOfSize:size weight:NSFontWeightRegular];
 }
 
-NSColor* ColorRGB(int r, int g, int b, CGFloat alpha) {
-    return [NSColor colorWithSRGBRed:static_cast<CGFloat>(r) / 255.0
-                               green:static_cast<CGFloat>(g) / 255.0
-                                blue:static_cast<CGFloat>(b) / 255.0
-                               alpha:alpha];
+bool IsDarkAppearance(NSAppearance* appearance) {
+    NSAppearance* active = appearance != nil ? appearance : NSApp.effectiveAppearance;
+    if (active == nil) {
+        return false;
+    }
+    NSAppearanceName match = [active bestMatchFromAppearancesWithNames:@[
+        NSAppearanceNameAqua,
+        NSAppearanceNameDarkAqua,
+    ]];
+    return [match isEqualToString:NSAppearanceNameDarkAqua] == YES;
 }
 
-NSColor* CardTopColor() {
-    return ColorRGB(255, 253, 248);
-}
+ThemePalette ResolveThemePalette(NSAppearance* appearance) {
+    const bool dark = IsDarkAppearance(appearance);
+    NSColor* accent = ResolveSystemAccentSRGB(appearance);
 
-NSColor* CardBottomColor() {
-    return ColorRGB(246, 240, 229);
-}
+    ThemePalette palette;
+    palette.dark = dark;
 
-NSColor* BorderColor() {
-    return ColorRGB(221, 211, 196);
-}
-
-NSColor* TextColor() {
-    return ColorRGB(37, 33, 28);
-}
-
-NSColor* MutedColor() {
-    return ColorRGB(122, 110, 93);
-}
-
-NSColor* OccasionColor() {
-    return ColorRGB(63, 57, 49);
-}
-
-NSColor* HolidayColor() {
-    return ColorRGB(190, 43, 43);
-}
-
-NSColor* SeparatorColor() {
-    return ColorRGB(231, 223, 211);
-}
-
-NSColor* LinkColor() {
-    return ColorRGB(150, 94, 42);
-}
-
-NSColor* DayNumberColor() {
-    return ColorRGB(168, 128, 80);
-}
-
-NSColor* ChipFillColor() {
-    return ColorRGB(255, 252, 246);
-}
-
-NSColor* ChipBorderColor() {
-    return ColorRGB(236, 227, 213);
-}
-
-NSColor* CheckColor() {
-    return ColorRGB(45, 120, 78);
+    if (dark) {
+        // Deep translucent frosted surface tinted subtly by macOS desktop accent
+        // so the behind-window wallpaper vibrancy blends naturally.
+        palette.cardTop = BlendSRGB(ColorRGB(34, 34, 38), accent, 0.08, 0.76);
+        palette.cardBottom = BlendSRGB(ColorRGB(20, 20, 24), accent, 0.10, 0.82);
+        palette.border = BlendSRGB(ColorRGB(255, 255, 255), accent, 0.20, 0.22);
+        palette.text = ColorRGB(246, 244, 242);
+        palette.muted = ColorRGB(184, 180, 174);
+        palette.occasion = ColorRGB(228, 224, 218);
+        palette.holiday = ColorRGB(255, 102, 98);
+        palette.separator = ColorRGB(255, 255, 255, 0.12);
+        palette.link = AdaptiveAccentTextColor(accent, true, 1.0);
+        palette.dayNumber = AdaptiveAccentTextColor(accent, true, 0.90);
+        palette.chipFill = BlendSRGB(ColorRGB(255, 255, 255), accent, 0.10, 0.07);
+        palette.chipBorder = BlendSRGB(ColorRGB(255, 255, 255), accent, 0.18, 0.15);
+        palette.check = ColorRGB(84, 214, 138);
+    } else {
+        // Warm translucent ivory frosted surface tinted gently by macOS desktop
+        // accent, harmonizing with Light Mode wallpaper vibrancy.
+        palette.cardTop = BlendSRGB(ColorRGB(255, 253, 249), accent, 0.05, 0.74);
+        palette.cardBottom = BlendSRGB(ColorRGB(246, 241, 233), accent, 0.08, 0.78);
+        palette.border = BlendSRGB(ColorRGB(205, 198, 188), accent, 0.18, 0.75);
+        palette.text = ColorRGB(32, 29, 26);
+        palette.muted = ColorRGB(108, 100, 92);
+        palette.occasion = ColorRGB(56, 51, 46);
+        palette.holiday = ColorRGB(194, 43, 43);
+        palette.separator = ColorRGB(0, 0, 0, 0.09);
+        palette.link = AdaptiveAccentTextColor(accent, false, 1.0);
+        palette.dayNumber = AdaptiveAccentTextColor(accent, false, 0.84);
+        palette.chipFill = ColorRGB(255, 255, 255, 0.56);
+        palette.chipBorder = BlendSRGB(ColorRGB(190, 182, 172), accent, 0.16, 0.45);
+        palette.check = ColorRGB(42, 130, 82);
+    }
+    return palette;
 }
 
 NSString* NSStringFromWide(const std::wstring& text) {
@@ -177,27 +241,73 @@ NSURL* GoogleSearchURL(const std::wstring& text) {
     return [NSURL URLWithString:[NSString stringWithUTF8String:encoded.c_str()]];
 }
 
-void FillCardGradient(CGContextRef context, CGRect rect, CGFloat radius) {
+CGPathRef CreateCardBubblePath(CGRect bodyRect, CGFloat radius, CGFloat arrowCenter,
+                               CGFloat arrowWidth, CGFloat arrowHeight) {
+    const CGFloat minX = CGRectGetMinX(bodyRect);
+    const CGFloat maxX = CGRectGetMaxX(bodyRect);
+    const CGFloat minY = CGRectGetMinY(bodyRect);
+    const CGFloat maxY = CGRectGetMaxY(bodyRect);
+    const CGFloat r = std::min(radius, std::min(bodyRect.size.width, bodyRect.size.height) * 0.5);
+
+    CGMutablePathRef path = CGPathCreateMutable();
+    CGPathMoveToPoint(path, nullptr, minX + r, minY);
+    if (arrowHeight > 0.0 && arrowWidth > 0.0) {
+        const CGFloat halfArrow = arrowWidth * 0.5;
+        const CGFloat clampedCenter =
+            std::clamp(arrowCenter, minX + r + halfArrow, maxX - r - halfArrow);
+        CGPathAddLineToPoint(path, nullptr, clampedCenter - halfArrow, minY);
+        CGPathAddLineToPoint(path, nullptr, clampedCenter, minY - arrowHeight);
+        CGPathAddLineToPoint(path, nullptr, clampedCenter + halfArrow, minY);
+    }
+    CGPathAddArcToPoint(path, nullptr, maxX, minY, maxX, maxY, r);
+    CGPathAddArcToPoint(path, nullptr, maxX, maxY, minX, maxY, r);
+    CGPathAddArcToPoint(path, nullptr, minX, maxY, minX, minY, r);
+    CGPathAddArcToPoint(path, nullptr, minX, minY, minX + r, minY, r);
+    CGPathCloseSubpath(path);
+    return path;
+}
+
+NSImage* CreateCardMaskImage(NSSize size, CGRect bodyRect, CGFloat radius, CGFloat arrowCenter,
+                             CGFloat arrowWidth, CGFloat arrowHeight) {
+    return [NSImage imageWithSize:size
+                          flipped:YES
+                   drawingHandler:^BOOL(NSRect) {
+                       CGContextRef ctx = NSGraphicsContext.currentContext.CGContext;
+                       if (ctx == nullptr) {
+                           return NO;
+                       }
+                       CGPathRef path = CreateCardBubblePath(bodyRect, radius, arrowCenter,
+                                                             arrowWidth, arrowHeight);
+                       CGContextAddPath(ctx, path);
+                       CGContextSetRGBFillColor(ctx, 0.0, 0.0, 0.0, 1.0);
+                       CGContextFillPath(ctx);
+                       CGPathRelease(path);
+                       return YES;
+                   }];
+}
+
+void FillCardGradientPath(CGContextRef context, CGPathRef path, CGRect gradientBounds,
+                          const ThemePalette& palette) {
     CGContextSaveGState(context);
-    CGPathRef path = CGPathCreateWithRoundedRect(rect, radius, radius, nullptr);
     CGContextAddPath(context, path);
     CGContextClip(context);
 
     CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     NSArray* colors = @[
-        (__bridge id)CardTopColor().CGColor,
-        (__bridge id)CardBottomColor().CGColor,
+        (__bridge id)palette.cardTop.CGColor,
+        (__bridge id)palette.cardBottom.CGColor,
     ];
     const CGFloat locations[2] = {0.0, 1.0};
     CGGradientRef gradient =
         CGGradientCreateWithColors(space, (__bridge CFArrayRef)colors, locations);
     if (gradient != nullptr) {
-        CGContextDrawLinearGradient(context, gradient, CGPointMake(CGRectGetMinX(rect), CGRectGetMinY(rect)),
-                                    CGPointMake(CGRectGetMinX(rect), CGRectGetMaxY(rect)), 0);
+        CGContextDrawLinearGradient(
+            context, gradient,
+            CGPointMake(CGRectGetMinX(gradientBounds), CGRectGetMinY(gradientBounds)),
+            CGPointMake(CGRectGetMinX(gradientBounds), CGRectGetMaxY(gradientBounds)), 0);
         CGGradientRelease(gradient);
     }
     CGColorSpaceRelease(space);
-    CGPathRelease(path);
     CGContextRestoreGState(context);
 }
 
@@ -215,49 +325,46 @@ NSParagraphStyle* MakeParagraphStyle(NSTextAlignment alignment, NSWritingDirecti
 
 NSImage* CreateMenuBarCalendarIcon() {
     const NSSize size = NSMakeSize(16.0, 16.0);
-    NSImage* image = [NSImage imageWithSize:size
-                                    flipped:YES
-                             drawingHandler:^BOOL(NSRect) {
-                                 [[NSColor blackColor] setStroke];
-                                 [[NSColor blackColor] setFill];
+    NSImage* image = [NSImage
+        imageWithSize:size
+              flipped:YES
+       drawingHandler:^BOOL(NSRect) {
+           [[NSColor blackColor] setStroke];
+           [[NSColor blackColor] setFill];
 
-                                 // Outer rounded calendar frame matching resources/segah.png.
-                                 NSBezierPath* frame =
-                                     [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(1.5, 3.0, 13.0, 11.5)
-                                                                     xRadius:2.2
-                                                                     yRadius:2.2];
-                                 frame.lineWidth = 1.4;
-                                 [frame stroke];
+           NSBezierPath* frame =
+               [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(1.5, 3.0, 13.0, 11.5)
+                                               xRadius:2.2
+                                               yRadius:2.2];
+           frame.lineWidth = 1.4;
+           [frame stroke];
 
-                                 // Top binding rings.
-                                 NSBezierPath* leftRing =
-                                     [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(4.3, 1.0, 1.5, 3.4)
-                                                                     xRadius:0.75
-                                                                     yRadius:0.75];
-                                 [leftRing fill];
+           NSBezierPath* leftRing =
+               [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(4.3, 1.0, 1.5, 3.4)
+                                               xRadius:0.75
+                                               yRadius:0.75];
+           [leftRing fill];
 
-                                 NSBezierPath* rightRing =
-                                     [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(10.2, 1.0, 1.5, 3.4)
-                                                                     xRadius:0.75
-                                                                     yRadius:0.75];
-                                 [rightRing fill];
+           NSBezierPath* rightRing =
+               [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(10.2, 1.0, 1.5, 3.4)
+                                               xRadius:0.75
+                                               yRadius:0.75];
+           [rightRing fill];
 
-                                 // Header separator line.
-                                 NSBezierPath* divider = [NSBezierPath bezierPath];
-                                 divider.lineWidth = 1.2;
-                                 [divider moveToPoint:NSMakePoint(1.5, 6.4)];
-                                 [divider lineToPoint:NSMakePoint(14.5, 6.4)];
-                                 [divider stroke];
+           NSBezierPath* divider = [NSBezierPath bezierPath];
+           divider.lineWidth = 1.2;
+           [divider moveToPoint:NSMakePoint(1.5, 6.4)];
+           [divider lineToPoint:NSMakePoint(14.5, 6.4)];
+           [divider stroke];
 
-                                 // Subtle filled body block echoing the teal block in segah.png.
-                                 NSBezierPath* body =
-                                     [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(3.4, 8.2, 9.2, 4.4)
-                                                                     xRadius:0.9
-                                                                     yRadius:0.9];
-                                 [[NSColor colorWithWhite:0.0 alpha:0.35] setFill];
-                                 [body fill];
-                                 return YES;
-                             }];
+           NSBezierPath* body =
+               [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(3.4, 8.2, 9.2, 4.4)
+                                               xRadius:0.9
+                                               yRadius:0.9];
+           [[NSColor colorWithWhite:0.0 alpha:0.35] setFill];
+           [body fill];
+           return YES;
+       }];
     [image setTemplate:YES];
     return image;
 }

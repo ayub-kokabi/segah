@@ -106,6 +106,7 @@ void DrawHeart(NSPoint center, CGFloat size, NSColor* color) {
 }
 
 - (NSSize)preferredSize;
+- (NSImage*)makeMaskImageForSize:(NSSize)size;
 - (void)resetState;
 
 @end
@@ -133,6 +134,19 @@ void DrawHeart(NSPoint center, CGFloat size, NSColor* color) {
 - (BOOL)acceptsFirstMouse:(NSEvent*)event {
     (void)event;
     return YES;
+}
+
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    [self setNeedsDisplay:YES];
+}
+
+- (NSImage*)makeMaskImageForSize:(NSSize)size {
+    if (_bodyHeight <= 0.0) {
+        [self preferredSize];
+    }
+    const CGRect bodyRect = CGRectMake(kMargin, kMargin, kBodyWidth, _bodyHeight);
+    return CreateCardMaskImage(size, bodyRect, kCornerRadius);
 }
 
 - (void)updateTrackingAreas {
@@ -178,36 +192,37 @@ void DrawHeart(NSPoint center, CGFloat size, NSColor* color) {
 }
 
 - (NSSize)preferredSize {
+    const ThemePalette palette = ResolveThemePalette(self.effectiveAppearance);
     const CGFloat contentWidth = kBodyWidth - (kPadding * 2.0);
     const CGFloat innerWidth = contentWidth - (kCardPad * 2.0);
 
     NSAttributedString* titleAttr = [[NSAttributedString alloc]
         initWithString:kTitle
-            attributes:[self rtlAttrsWithFontSize:19.0 color:TextColor() wrap:NO]];
+            attributes:[self rtlAttrsWithFontSize:19.0 color:palette.text wrap:NO]];
     NSAttributedString* subtitleAttr = [[NSAttributedString alloc]
         initWithString:kSubtitle
-            attributes:[self rtlAttrsWithFontSize:12.0 color:MutedColor() wrap:YES]];
+            attributes:[self rtlAttrsWithFontSize:12.0 color:palette.muted wrap:YES]];
     NSAttributedString* thanksHeadAttr = [[NSAttributedString alloc]
         initWithString:kThanksHeading
-            attributes:[self rtlAttrsWithFontSize:13.5 color:TextColor() wrap:NO]];
+            attributes:[self rtlAttrsWithFontSize:13.5 color:palette.text wrap:NO]];
     NSAttributedString* thanksFontAttr = [[NSAttributedString alloc]
         initWithString:kThanksFont
-            attributes:[self rtlAttrsWithFontSize:12.0 color:MutedColor() wrap:YES]];
+            attributes:[self rtlAttrsWithFontSize:12.0 color:palette.muted wrap:YES]];
     NSAttributedString* thanksCalAttr = [[NSAttributedString alloc]
         initWithString:kThanksCalendar
-            attributes:[self rtlAttrsWithFontSize:12.0 color:MutedColor() wrap:YES]];
+            attributes:[self rtlAttrsWithFontSize:12.0 color:palette.muted wrap:YES]];
     NSAttributedString* supportTitleAttr = [[NSAttributedString alloc]
         initWithString:kSupportTitle
-            attributes:[self rtlAttrsWithFontSize:13.5 color:TextColor() wrap:NO]];
+            attributes:[self rtlAttrsWithFontSize:13.5 color:palette.text wrap:NO]];
     NSAttributedString* supportBodyAttr = [[NSAttributedString alloc]
         initWithString:kSupportBody
-            attributes:[self rtlAttrsWithFontSize:12.0 color:MutedColor() wrap:YES]];
+            attributes:[self rtlAttrsWithFontSize:12.0 color:palette.muted wrap:YES]];
     NSAttributedString* heartAttr = [[NSAttributedString alloc]
         initWithString:kHeartLine
-            attributes:[self footerAttrsWithColor:MutedColor()]];
+            attributes:[self footerAttrsWithColor:palette.muted]];
     NSAttributedString* authorAttr = [[NSAttributedString alloc]
         initWithString:kAuthorName
-            attributes:[self footerAttrsWithColor:LinkColor()]];
+            attributes:[self footerAttrsWithColor:palette.link]];
 
     const CGFloat titleH = MeasureAttributed(titleAttr, contentWidth).height;
     const CGFloat subtitleH = MeasureAttributed(subtitleAttr, contentWidth).height;
@@ -244,14 +259,19 @@ void DrawHeart(NSPoint center, CGFloat size, NSColor* color) {
         [self preferredSize];
     }
 
-    const CGRect bodyRect = CGRectMake(kMargin, kMargin, kBodyWidth, _bodyHeight);
-    FillCardGradient(ctx, bodyRect, kCornerRadius);
+    const ThemePalette palette = ResolveThemePalette(self.effectiveAppearance);
 
-    NSBezierPath* borderPath = [NSBezierPath bezierPathWithRoundedRect:bodyRect
-                                                               xRadius:kCornerRadius
-                                                               yRadius:kCornerRadius];
+    const CGRect bodyRect = CGRectMake(kMargin, kMargin, kBodyWidth, _bodyHeight);
+    CGPathRef bodyPath = CreateCardBubblePath(bodyRect, kCornerRadius);
+    FillCardGradientPath(ctx, bodyPath, bodyRect, palette);
+    CGPathRelease(bodyPath);
+
+    const CGRect strokeBody = CGRectInset(bodyRect, 0.5, 0.5);
+    NSBezierPath* borderPath = [NSBezierPath bezierPathWithRoundedRect:strokeBody
+                                                               xRadius:kCornerRadius - 0.5
+                                                               yRadius:kCornerRadius - 0.5];
     borderPath.lineWidth = 1.0;
-    [BorderColor() setStroke];
+    [palette.border setStroke];
     [borderPath stroke];
 
     const CGFloat left = kMargin + kPadding;
@@ -268,7 +288,7 @@ void DrawHeart(NSPoint center, CGFloat size, NSColor* color) {
     };
 
     const auto drawSeparator = [&] {
-        [SeparatorColor() setStroke];
+        [palette.separator setStroke];
         NSBezierPath* sep = [NSBezierPath bezierPath];
         sep.lineWidth = 1.0;
         [sep moveToPoint:NSMakePoint(left, y + 0.5)];
@@ -278,12 +298,12 @@ void DrawHeart(NSPoint center, CGFloat size, NSColor* color) {
 
     NSAttributedString* titleAttr = [[NSAttributedString alloc]
         initWithString:kTitle
-            attributes:[self rtlAttrsWithFontSize:19.0 color:TextColor() wrap:NO]];
+            attributes:[self rtlAttrsWithFontSize:19.0 color:palette.text wrap:NO]];
     y += drawBlock(titleAttr, left, contentWidth) + 4.0;
 
     NSAttributedString* subtitleAttr = [[NSAttributedString alloc]
         initWithString:kSubtitle
-            attributes:[self rtlAttrsWithFontSize:12.0 color:MutedColor() wrap:YES]];
+            attributes:[self rtlAttrsWithFontSize:12.0 color:palette.muted wrap:YES]];
     y += drawBlock(subtitleAttr, left, contentWidth) + 16.0;
 
     drawSeparator();
@@ -291,20 +311,20 @@ void DrawHeart(NSPoint center, CGFloat size, NSColor* color) {
 
     NSAttributedString* thanksHeadAttr = [[NSAttributedString alloc]
         initWithString:kThanksHeading
-            attributes:[self rtlAttrsWithFontSize:13.5 color:TextColor() wrap:NO]];
+            attributes:[self rtlAttrsWithFontSize:13.5 color:palette.text wrap:NO]];
     y += drawBlock(thanksHeadAttr, left, contentWidth) + 4.0;
 
     NSAttributedString* thanksFontAttr = [[NSAttributedString alloc]
         initWithString:kThanksFont
-            attributes:[self rtlAttrsWithFontSize:12.0 color:MutedColor() wrap:YES]];
+            attributes:[self rtlAttrsWithFontSize:12.0 color:palette.muted wrap:YES]];
     y += drawBlock(thanksFontAttr, left, contentWidth) + 4.0;
 
     NSMutableAttributedString* thanksCalAttr = [[NSMutableAttributedString alloc]
         initWithString:kThanksCalendar
-            attributes:[self rtlAttrsWithFontSize:12.0 color:MutedColor() wrap:YES]];
+            attributes:[self rtlAttrsWithFontSize:12.0 color:palette.muted wrap:YES]];
     const NSRange timeIrRange = [kThanksCalendar rangeOfString:kTimeIrLabel];
     if (timeIrRange.location != NSNotFound) {
-        NSColor* linkColor = _hovered == AboutTarget::TimeIr ? HolidayColor() : LinkColor();
+        NSColor* linkColor = _hovered == AboutTarget::TimeIr ? palette.holiday : palette.link;
         [thanksCalAttr addAttribute:NSForegroundColorAttributeName
                               value:linkColor
                               range:timeIrRange];
@@ -321,10 +341,10 @@ void DrawHeart(NSPoint center, CGFloat size, NSColor* color) {
     // Support inner card.
     NSAttributedString* supportTitleAttr = [[NSAttributedString alloc]
         initWithString:kSupportTitle
-            attributes:[self rtlAttrsWithFontSize:13.5 color:TextColor() wrap:NO]];
+            attributes:[self rtlAttrsWithFontSize:13.5 color:palette.text wrap:NO]];
     NSAttributedString* supportBodyAttr = [[NSAttributedString alloc]
         initWithString:kSupportBody
-            attributes:[self rtlAttrsWithFontSize:12.0 color:MutedColor() wrap:YES]];
+            attributes:[self rtlAttrsWithFontSize:12.0 color:palette.muted wrap:YES]];
     const CGFloat supportTitleH = MeasureAttributed(supportTitleAttr, innerWidth).height;
     const CGFloat supportBodyH = MeasureAttributed(supportBodyAttr, innerWidth).height;
     const CGFloat cardHeight =
@@ -334,10 +354,10 @@ void DrawHeart(NSPoint center, CGFloat size, NSColor* color) {
     NSBezierPath* cardPath = [NSBezierPath bezierPathWithRoundedRect:cardRect
                                                              xRadius:12.0
                                                              yRadius:12.0];
-    [ChipFillColor() setFill];
+    [palette.chipFill setFill];
     [cardPath fill];
     cardPath.lineWidth = 1.0;
-    [ChipBorderColor() setStroke];
+    [palette.chipBorder setStroke];
     [cardPath stroke];
 
     CGFloat cardY = y + kCardPad;
@@ -353,12 +373,19 @@ void DrawHeart(NSPoint center, CGFloat size, NSColor* color) {
     const CGFloat chipLeft = left + kCardPad;
     const CGFloat chipRight = right - kCardPad;
     const CGRect chipRect = CGRectMake(chipLeft, cardY, chipRight - chipLeft, kChipHeight);
-    FillCardGradient(ctx, chipRect, 9.0);
     NSBezierPath* chipPath = [NSBezierPath bezierPathWithRoundedRect:chipRect
                                                              xRadius:9.0
                                                              yRadius:9.0];
+    if (palette.dark) {
+        [[NSColor colorWithSRGBRed:0.0 green:0.0 blue:0.0 alpha:0.26] setFill];
+        [chipPath fill];
+    } else {
+        CGPathRef chipFillPath = CreateCardBubblePath(chipRect, 9.0);
+        FillCardGradientPath(ctx, chipFillPath, chipRect, palette);
+        CGPathRelease(chipFillPath);
+    }
     chipPath.lineWidth = 1.0;
-    [ChipBorderColor() setStroke];
+    [palette.chipBorder setStroke];
     [chipPath stroke];
 
     _copyRect = CGRectMake(chipRight - 8.0 - kCopySize, cardY + ((kChipHeight - kCopySize) * 0.5),
@@ -368,7 +395,7 @@ void DrawHeart(NSPoint center, CGFloat size, NSColor* color) {
     const CGFloat numberWidth = std::max<CGFloat>(1.0, CGRectGetMinX(_copyRect) - 10.0 - numberLeft);
     NSDictionary* cardAttrs = @{
         NSFontAttributeName : VazirmatnFont(17.0),
-        NSForegroundColorAttributeName : TextColor(),
+        NSForegroundColorAttributeName : palette.text,
         NSParagraphStyleAttributeName :
             MakeParagraphStyle(NSTextAlignmentLeft, NSWritingDirectionLeftToRight,
                                NSLineBreakByClipping),
@@ -393,10 +420,10 @@ void DrawHeart(NSPoint center, CGFloat size, NSColor* color) {
         [checkPath lineToPoint:NSMakePoint(copyCenter.x - (check * 0.2),
                                            copyCenter.y + (check * 0.8))];
         [checkPath lineToPoint:NSMakePoint(copyCenter.x + check, copyCenter.y - (check * 0.7))];
-        [CheckColor() setStroke];
+        [palette.check setStroke];
         [checkPath stroke];
     } else {
-        NSColor* iconColor = _hovered == AboutTarget::Copy ? HolidayColor() : MutedColor();
+        NSColor* iconColor = _hovered == AboutTarget::Copy ? palette.holiday : palette.muted;
         const CGFloat icon = 5.0;
         const CGRect backRect =
             CGRectMake(copyCenter.x - icon, copyCenter.y - icon, icon * 1.55, icon * 1.55);
@@ -414,7 +441,7 @@ void DrawHeart(NSPoint center, CGFloat size, NSColor* color) {
                                                                   xRadius:2.0
                                                                   yRadius:2.0];
         frontPath.lineWidth = 1.4;
-        [CardTopColor() setFill];
+        [[palette.cardTop colorWithAlphaComponent:0.95] setFill];
         [frontPath fill];
         [iconColor setStroke];
         [frontPath stroke];
@@ -425,7 +452,7 @@ void DrawHeart(NSPoint center, CGFloat size, NSColor* color) {
     // Footer: "ساخته شده با عشق" + vector heart + author link.
     NSAttributedString* heartAttr = [[NSAttributedString alloc]
         initWithString:kHeartLine
-            attributes:[self footerAttrsWithColor:MutedColor()]];
+            attributes:[self footerAttrsWithColor:palette.muted]];
     const CGSize heartSize = MeasureAttributed(heartAttr, contentWidth);
     [heartAttr drawWithRect:NSMakeRect(left, y, contentWidth, heartSize.height)
                     options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading];
@@ -433,11 +460,11 @@ void DrawHeart(NSPoint center, CGFloat size, NSColor* color) {
         const CGFloat glyphSize = 11.0;
         const CGFloat heartX =
             ((left + right) * 0.5) - (heartSize.width * 0.5) - 5.0 - (glyphSize * 0.5);
-        DrawHeart(NSMakePoint(heartX, y + (heartSize.height * 0.5)), glyphSize, HolidayColor());
+        DrawHeart(NSMakePoint(heartX, y + (heartSize.height * 0.5)), glyphSize, palette.holiday);
     }
     y += heartSize.height + 2.0;
 
-    NSColor* authorColor = _hovered == AboutTarget::Author ? HolidayColor() : LinkColor();
+    NSColor* authorColor = _hovered == AboutTarget::Author ? palette.holiday : palette.link;
     NSAttributedString* authorAttr = [[NSAttributedString alloc]
         initWithString:kAuthorName
             attributes:[self footerAttrsWithColor:authorColor]];
@@ -536,10 +563,25 @@ void DrawHeart(NSPoint center, CGFloat size, NSColor* color) {
 namespace segah::mac {
 
 MacAboutWindow::MacAboutWindow() {
-    panel_ = [[SegahPanel alloc] initWithContentRect:NSMakeRect(0, 0, 396, 460)];
+    const NSRect initialFrame = NSMakeRect(0, 0, 396, 460);
+    panel_ = [[SegahPanel alloc] initWithContentRect:initialFrame];
     panel_.allowsKeyWindow = YES;
-    view_ = [[SegahAboutView alloc] initWithFrame:NSMakeRect(0, 0, 396, 460)];
-    panel_.contentView = view_;
+
+    NSView* container = [[NSView alloc] initWithFrame:initialFrame];
+    container.autoresizesSubviews = YES;
+
+    effectView_ = [[NSVisualEffectView alloc] initWithFrame:initialFrame];
+    effectView_.material = NSVisualEffectMaterialPopover;
+    effectView_.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+    effectView_.state = NSVisualEffectStateActive;
+    effectView_.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [container addSubview:effectView_];
+
+    view_ = [[SegahAboutView alloc] initWithFrame:initialFrame];
+    view_.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [container addSubview:view_];
+
+    panel_.contentView = container;
 
     MacAboutWindow* self = this;
     panel_.onEscapePressed = ^{
@@ -550,7 +592,20 @@ MacAboutWindow::MacAboutWindow() {
 MacAboutWindow::~MacAboutWindow() {
     Hide();
     panel_ = nil;
+    effectView_ = nil;
     view_ = nil;
+}
+
+void MacAboutWindow::RefreshAppearance() {
+    if (view_ != nil) {
+        [view_ setNeedsDisplay:YES];
+    }
+    if (effectView_ != nil) {
+        [effectView_ setNeedsDisplay:YES];
+    }
+    if (panel_ != nil && animator_.IsVisible()) {
+        [panel_ invalidateShadow];
+    }
 }
 
 bool MacAboutWindow::Show(NSRect anchorScreenRect, NSScreen* screen) {
@@ -564,7 +619,11 @@ bool MacAboutWindow::Show(NSRect anchorScreenRect, NSScreen* screen) {
         activeScreen != nil ? activeScreen.visibleFrame : NSMakeRect(0, 0, 1440, 900);
 
     const NSSize panelSize = [view_ preferredSize];
-    [view_ setFrameSize:panelSize];
+    const NSRect localBounds = NSMakeRect(0, 0, panelSize.width, panelSize.height);
+    panel_.contentView.frame = localBounds;
+    effectView_.frame = localBounds;
+    view_.frame = localBounds;
+    effectView_.maskImage = [view_ makeMaskImageForSize:panelSize];
 
     const CGFloat anchorCenterX = NSMidX(anchorScreenRect);
     const CGFloat minX = NSMinX(visible) + 6.0;

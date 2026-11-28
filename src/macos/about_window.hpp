@@ -19,6 +19,7 @@ public:
     MacAboutWindow& operator=(const MacAboutWindow&) = delete;
 
     bool Show(NSRect anchorScreenRect, NSScreen* screen);
+    void RefreshAppearance();
     void Hide();
 
     bool IsVisible() const { return animator_.IsVisible(); }
@@ -26,6 +27,7 @@ public:
 
 private:
     SegahPanel* panel_ = nil;
+    NSVisualEffectView* effectView_ = nil;
     SegahAboutView* view_ = nil;
     CardAnimator animator_;
     NSRect targetFrame_ = NSZeroRect;

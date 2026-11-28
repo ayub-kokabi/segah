@@ -97,6 +97,7 @@ CGSize MeasureWrapped(NSAttributedString* attr, CGFloat maxWidth) {
 - (NSSize)configureWithContent:(const PopoverContent&)content
                 maxScreenWidth:(CGFloat)maxScreenWidth;
 - (void)setArrowCenter:(CGFloat)arrowCenter;
+- (NSImage*)makeMaskImageForSize:(NSSize)size;
 - (void)setAboutHandler:(std::function<void()>)handler;
 - (void)setLinkOpenedHandler:(std::function<void()>)handler;
 - (void)clearHover;
@@ -121,6 +122,17 @@ CGSize MeasureWrapped(NSAttributedString* attr, CGFloat maxWidth) {
 - (BOOL)acceptsFirstMouse:(NSEvent*)event {
     (void)event;
     return YES;
+}
+
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    [self setNeedsDisplay:YES];
+}
+
+- (NSImage*)makeMaskImageForSize:(NSSize)size {
+    const CGRect bodyRect = CGRectMake(_bodyLeft, _bodyTop, _bodyWidth, _bodyHeight);
+    return CreateCardMaskImage(size, bodyRect, kCornerRadius, _arrowCenter, kArrowWidth,
+                               kArrowHeight);
 }
 
 - (void)updateTrackingAreas {
@@ -262,39 +274,30 @@ CGSize MeasureWrapped(NSAttributedString* attr, CGFloat maxWidth) {
         return;
     }
 
+    const ThemePalette palette = ResolveThemePalette(self.effectiveAppearance);
+
+    // Unified rounded card + upward speech-bubble arrow so translucent gradient
+    // fills and borders join with zero double-blended seam.
     const CGRect bodyRect = CGRectMake(_bodyLeft, _bodyTop, _bodyWidth, _bodyHeight);
-    FillCardGradient(ctx, bodyRect, kCornerRadius);
+    const CGRect gradientBounds =
+        CGRectMake(_bodyLeft, _bodyTop - kArrowHeight, _bodyWidth, _bodyHeight + kArrowHeight);
+    CGPathRef bubblePath = CreateCardBubblePath(bodyRect, kCornerRadius, _arrowCenter, kArrowWidth,
+                                                kArrowHeight);
+    FillCardGradientPath(ctx, bubblePath, gradientBounds, palette);
+    CGPathRelease(bubblePath);
 
-    // Card outline.
-    NSBezierPath* borderPath = [NSBezierPath bezierPathWithRoundedRect:bodyRect
-                                                               xRadius:kCornerRadius
-                                                               yRadius:kCornerRadius];
-    borderPath.lineWidth = 1.0;
-    [BorderColor() setStroke];
-    [borderPath stroke];
-
-    // Upward speech-bubble arrow pointing at the macOS menu bar item.
-    const CGFloat baseY = CGRectGetMinY(bodyRect) + 1.0;
-    const CGFloat tipY = CGRectGetMinY(bodyRect) - kArrowHeight;
-    const NSPoint leftBase = NSMakePoint(_arrowCenter - (kArrowWidth * 0.5), baseY);
-    const NSPoint rightBase = NSMakePoint(_arrowCenter + (kArrowWidth * 0.5), baseY);
-    const NSPoint tip = NSMakePoint(_arrowCenter, tipY);
-
-    NSBezierPath* arrowFill = [NSBezierPath bezierPath];
-    [arrowFill moveToPoint:leftBase];
-    [arrowFill lineToPoint:rightBase];
-    [arrowFill lineToPoint:tip];
-    [arrowFill closePath];
-    [CardTopColor() setFill];
-    [arrowFill fill];
-
-    NSBezierPath* arrowStroke = [NSBezierPath bezierPath];
-    arrowStroke.lineWidth = 1.0;
-    [arrowStroke moveToPoint:leftBase];
-    [arrowStroke lineToPoint:tip];
-    [arrowStroke lineToPoint:rightBase];
-    [BorderColor() setStroke];
-    [arrowStroke stroke];
+    // Stroke 0.5 pt inside the mask contour so hairline edges stay crisp on 1x/2x.
+    const CGRect strokeBody = CGRectInset(bodyRect, 0.5, 0.5);
+    CGPathRef strokePath = CreateCardBubblePath(strokeBody, kCornerRadius - 0.5, _arrowCenter,
+                                                kArrowWidth - 0.5, kArrowHeight - 0.5);
+    CGContextSaveGState(ctx);
+    CGContextAddPath(ctx, strokePath);
+    CGContextSetStrokeColorWithColor(ctx, palette.border.CGColor);
+    CGContextSetLineWidth(ctx, 1.0);
+    CGContextSetLineJoin(ctx, kCGLineJoinRound);
+    CGContextStrokePath(ctx);
+    CGContextRestoreGState(ctx);
+    CGPathRelease(strokePath);
 
     const CGFloat left = _bodyLeft + kPadding;
     const CGFloat right = _bodyLeft + _bodyWidth - kPadding;
@@ -320,35 +323,35 @@ CGSize MeasureWrapped(NSAttributedString* attr, CGFloat maxWidth) {
 
     NSDictionary* dateAttrs = @{
         NSFontAttributeName : dateFont,
-        NSForegroundColorAttributeName : TextColor(),
+        NSForegroundColorAttributeName : palette.text,
         NSParagraphStyleAttributeName :
             MakeParagraphStyle(NSTextAlignmentRight, NSWritingDirectionLeftToRight,
                                NSLineBreakByClipping),
     };
     NSDictionary* monthAttrs = @{
         NSFontAttributeName : monthFont,
-        NSForegroundColorAttributeName : TextColor(),
+        NSForegroundColorAttributeName : palette.text,
         NSParagraphStyleAttributeName :
             MakeParagraphStyle(NSTextAlignmentRight, NSWritingDirectionRightToLeft,
                                NSLineBreakByClipping),
     };
     NSDictionary* weekdayAttrs = @{
         NSFontAttributeName : weekdayFont,
-        NSForegroundColorAttributeName : _content.holiday ? HolidayColor() : TextColor(),
+        NSForegroundColorAttributeName : _content.holiday ? palette.holiday : palette.text,
         NSParagraphStyleAttributeName :
             MakeParagraphStyle(NSTextAlignmentRight, NSWritingDirectionRightToLeft,
                                NSLineBreakByClipping),
     };
     NSDictionary* holidayAttrs = @{
         NSFontAttributeName : holidayFont,
-        NSForegroundColorAttributeName : HolidayColor(),
+        NSForegroundColorAttributeName : palette.holiday,
         NSParagraphStyleAttributeName :
             MakeParagraphStyle(NSTextAlignmentRight, NSWritingDirectionRightToLeft,
                                NSLineBreakByClipping),
     };
     NSDictionary* dayAttrs = @{
         NSFontAttributeName : dayFont,
-        NSForegroundColorAttributeName : _content.holiday ? HolidayColor() : DayNumberColor(),
+        NSForegroundColorAttributeName : _content.holiday ? palette.holiday : palette.dayNumber,
         NSParagraphStyleAttributeName :
             MakeParagraphStyle(NSTextAlignmentCenter, NSWritingDirectionLeftToRight,
                                NSLineBreakByClipping),
@@ -424,7 +427,7 @@ CGSize MeasureWrapped(NSAttributedString* attr, CGFloat maxWidth) {
         rowTop += kNoteGap;
         NSDictionary* noteAttrs = @{
             NSFontAttributeName : noteFont,
-            NSForegroundColorAttributeName : LinkColor(),
+            NSForegroundColorAttributeName : palette.link,
             NSParagraphStyleAttributeName :
                 MakeParagraphStyle(NSTextAlignmentRight, NSWritingDirectionRightToLeft,
                                    NSLineBreakByWordWrapping, 1.15),
@@ -458,7 +461,7 @@ CGSize MeasureWrapped(NSAttributedString* attr, CGFloat maxWidth) {
     // Occasions list.
     if (!_events.empty()) {
         rowTop += kSeparatorGap;
-        [SeparatorColor() setStroke];
+        [palette.separator setStroke];
         NSBezierPath* sep = [NSBezierPath bezierPath];
         sep.lineWidth = 1.0;
         [sep moveToPoint:NSMakePoint(left, rowTop + 0.5)];
@@ -472,7 +475,7 @@ CGSize MeasureWrapped(NSAttributedString* attr, CGFloat maxWidth) {
         for (size_t i = 0; i < _events.size(); ++i) {
             EventRowLayout& event = _events[i];
             const bool hovered = static_cast<int>(i) == _hoveredLink;
-            NSColor* color = (event.holiday || hovered) ? HolidayColor() : OccasionColor();
+            NSColor* color = (event.holiday || hovered) ? palette.holiday : palette.occasion;
 
             NSMutableAttributedString* styled =
                 [[NSMutableAttributedString alloc] initWithAttributedString:event.text];
@@ -498,7 +501,7 @@ CGSize MeasureWrapped(NSAttributedString* attr, CGFloat maxWidth) {
 
     // Footer separator + About row.
     rowTop += kAboutGap;
-    [SeparatorColor() setStroke];
+    [palette.separator setStroke];
     NSBezierPath* footerSep = [NSBezierPath bezierPath];
     footerSep.lineWidth = 1.0;
     [footerSep moveToPoint:NSMakePoint(left, rowTop + 0.5)];
@@ -508,7 +511,7 @@ CGSize MeasureWrapped(NSAttributedString* attr, CGFloat maxWidth) {
 
     NSDictionary* aboutAttrs = @{
         NSFontAttributeName : aboutFont,
-        NSForegroundColorAttributeName : _hoveredAbout ? HolidayColor() : LinkColor(),
+        NSForegroundColorAttributeName : _hoveredAbout ? palette.holiday : palette.link,
         NSParagraphStyleAttributeName :
             MakeParagraphStyle(NSTextAlignmentRight, NSWritingDirectionRightToLeft,
                                NSLineBreakByClipping),
@@ -596,16 +599,44 @@ CGSize MeasureWrapped(NSAttributedString* attr, CGFloat maxWidth) {
 namespace segah::mac {
 
 MacPopoverWindow::MacPopoverWindow() {
-    panel_ = [[SegahPanel alloc] initWithContentRect:NSMakeRect(0, 0, 360, 200)];
+    const NSRect initialFrame = NSMakeRect(0, 0, 360, 200);
+    panel_ = [[SegahPanel alloc] initWithContentRect:initialFrame];
     panel_.allowsKeyWindow = NO;
-    view_ = [[SegahPopoverView alloc] initWithFrame:NSMakeRect(0, 0, 360, 200)];
-    panel_.contentView = view_;
+
+    NSView* container = [[NSView alloc] initWithFrame:initialFrame];
+    container.autoresizesSubviews = YES;
+
+    effectView_ = [[NSVisualEffectView alloc] initWithFrame:initialFrame];
+    effectView_.material = NSVisualEffectMaterialPopover;
+    effectView_.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+    effectView_.state = NSVisualEffectStateActive;
+    effectView_.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [container addSubview:effectView_];
+
+    view_ = [[SegahPopoverView alloc] initWithFrame:initialFrame];
+    view_.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [container addSubview:view_];
+
+    panel_.contentView = container;
 }
 
 MacPopoverWindow::~MacPopoverWindow() {
     HideNow();
     panel_ = nil;
+    effectView_ = nil;
     view_ = nil;
+}
+
+void MacPopoverWindow::RefreshAppearance() {
+    if (view_ != nil) {
+        [view_ setNeedsDisplay:YES];
+    }
+    if (effectView_ != nil) {
+        [effectView_ setNeedsDisplay:YES];
+    }
+    if (panel_ != nil && animator_.IsVisible()) {
+        [panel_ invalidateShadow];
+    }
 }
 
 void MacPopoverWindow::SetAboutHandler(std::function<void()> handler) {
@@ -626,7 +657,10 @@ NSRect MacPopoverWindow::LayoutAndPrepare(const PopoverContent& content, NSRect 
 
     const NSSize panelSize = [view_ configureWithContent:content
                                           maxScreenWidth:visible.size.width];
-    [view_ setFrameSize:panelSize];
+    const NSRect localBounds = NSMakeRect(0, 0, panelSize.width, panelSize.height);
+    panel_.contentView.frame = localBounds;
+    effectView_.frame = localBounds;
+    view_.frame = localBounds;
 
     const CGFloat anchorCenterX = NSMidX(anchorScreenRect);
     const CGFloat minX = NSMinX(visible) + 4.0;
@@ -644,6 +678,7 @@ NSRect MacPopoverWindow::LayoutAndPrepare(const PopoverContent& content, NSRect 
     const CGFloat arrowCenter =
         std::clamp(anchorCenterX - originX, leftArrowLimit, rightArrowLimit);
     [view_ setArrowCenter:arrowCenter];
+    effectView_.maskImage = [view_ makeMaskImageForSize:panelSize];
 
     return NSMakeRect(std::round(originX), std::round(originY), panelSize.width, panelSize.height);
 }
