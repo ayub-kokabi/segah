@@ -1,12 +1,11 @@
 #include "calendar_service.hpp"
-#include <windows.h>
-
-#include <winhttp.h>
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 #include <cwctype>
 #include <memory>
 #include <mutex>
@@ -15,6 +14,8 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#include "calendar_platform.hpp"
 
 namespace segah {
 namespace {
@@ -63,13 +64,17 @@ bool DecodeUtf8(std::string_view text, size_t& index, uint32_t& codePoint) {
 }
 
 void AppendCodePoint(std::wstring& out, uint32_t codePoint) {
-    if (codePoint <= 0xFFFF) {
+    if constexpr (sizeof(wchar_t) == 2) {
+        if (codePoint <= 0xFFFFU) {
+            out.push_back(static_cast<wchar_t>(codePoint));
+            return;
+        }
+        codePoint -= 0x10000U;
+        out.push_back(static_cast<wchar_t>(0xD800U + (codePoint >> 10U)));
+        out.push_back(static_cast<wchar_t>(0xDC00U + (codePoint & 0x3FFU)));
+    } else {
         out.push_back(static_cast<wchar_t>(codePoint));
-        return;
     }
-    codePoint -= 0x10000U;
-    out.push_back(static_cast<wchar_t>(0xD800U + (codePoint >> 10U)));
-    out.push_back(static_cast<wchar_t>(0xDC00U + (codePoint & 0x3FFU)));
 }
 
 bool Utf8ToWide(std::string_view text, wstring& out) {
@@ -109,11 +114,13 @@ void WideToUtf8(const wstring& text, std::string& out) {
     out.reserve(text.size());
     for (size_t index = 0; index < text.size(); ++index) {
         uint32_t codePoint = static_cast<uint32_t>(text[index]);
-        if (codePoint >= 0xD800 && codePoint <= 0xDBFF && index + 1 < text.size()) {
-            const uint32_t low = static_cast<uint32_t>(text[index + 1]);
-            if (low >= 0xDC00 && low <= 0xDFFF) {
-                codePoint = 0x10000U + ((codePoint - 0xD800U) << 10U) + (low - 0xDC00U);
-                ++index;
+        if constexpr (sizeof(wchar_t) == 2) {
+            if (codePoint >= 0xD800 && codePoint <= 0xDBFF && index + 1 < text.size()) {
+                const uint32_t low = static_cast<uint32_t>(text[index + 1]);
+                if (low >= 0xDC00 && low <= 0xDFFF) {
+                    codePoint = 0x10000U + ((codePoint - 0xD800U) << 10U) + (low - 0xDC00U);
+                    ++index;
+                }
             }
         }
         AppendUtf8(out, codePoint);
@@ -749,157 +756,32 @@ bool ParseTodayPage(const wstring& html, const Date& requested, CalendarSnapshot
     return true;
 }
 
-struct HandleCloser {
-    void operator()(HINTERNET handle) const {
-        if (handle != nullptr) {
-            WinHttpCloseHandle(handle);
-        }
-    }
-};
+Date LocalGregorianDate() {
+    const std::time_t now = std::time(nullptr);
+    std::tm localTime{};
+#ifdef _WIN32
+    localtime_s(&localTime, &now);
+#else
+    localtime_r(&now, &localTime);
+#endif
+    return Date{
+        localTime.tm_year + 1900,
+        localTime.tm_mon + 1,
+        localTime.tm_mday,
+    };
+}
 
-using WinHttpHandle = std::unique_ptr<void, HandleCloser>;
-
-// time.ir renders the whole day (date boxes and events) into the HTML, so the
-// page is fetched instead of the JSON API the app used before.
-bool HttpGetToday(std::string& body) {
-    WinHttpHandle const session(WinHttpOpen(
-        L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
-        L"Chrome/131.0.0.0 Safari/537.36",
-        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
-    if (!session) {
-        return false;
-    }
-    WinHttpSetTimeouts(session.get(), 4000, 4000, 6000, 10000);
-
-    WinHttpHandle const connection(
-        WinHttpConnect(session.get(), L"www.time.ir", INTERNET_DEFAULT_HTTPS_PORT, 0));
-    if (!connection) {
-        return false;
-    }
-    WinHttpHandle const request(WinHttpOpenRequest(connection.get(), L"GET", L"/today", nullptr,
-                                                   WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                                   WINHTTP_FLAG_SECURE));
-    if (!request) {
-        return false;
-    }
-
-    const wchar_t headers[] =
-        L"Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n"
-        L"Accept-Encoding: identity\r\n"
-        L"Accept-Language: fa-IR,fa;q=0.9,en;q=0.8\r\n";
-    if ((WinHttpSendRequest(request.get(), headers, static_cast<DWORD>(-1), WINHTTP_NO_REQUEST_DATA,
-                            0, 0, 0) == 0) ||
-        (WinHttpReceiveResponse(request.get(), nullptr) == 0)) {
-        return false;
-    }
-
-    DWORD status = 0;
-    DWORD statusSize = sizeof(status);
-    if ((WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize,
-                             WINHTTP_NO_HEADER_INDEX) == 0) ||
-        status != 200) {
-        return false;
-    }
-
-    body.clear();
-    for (;;) {
-        DWORD available = 0;
-        if ((WinHttpQueryDataAvailable(request.get(), &available) == 0) || available == 0) {
-            break;
-        }
-        if (body.size() + available > 4ULL * 1024 * 1024) {
-            return false;
-        }
-        std::string chunk(available, '\0');
-        DWORD read = 0;
-        if (WinHttpReadData(request.get(), chunk.data(), available, &read) == 0) {
-            return false;
-        }
-        body.append(chunk.data(), read);
-        if (read == 0) {
-            break;
-        }
-    }
-    return !body.empty();
+std::uint64_t MonotonicMillis() {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
 }
 
 bool FetchToday(const Date& requested, CalendarSnapshot& out, std::string& body) {
-    if (!HttpGetToday(body)) {
+    if (!platform::HttpGetToday(body)) {
         return false;
     }
-    wstring html;
-    if (!Utf8ToWide(body, html)) {
-        return false;
-    }
-    return ParseTodayPage(html, requested, out);
-}
-
-// The day's data never changes while the date stays the same, so the parsed
-// values are kept as JSON and re-used after a restart. The page itself is only
-// downloaded and parsed on a day that has no cache file yet.
-wstring CacheFilePath() {
-    wchar_t buffer[MAX_PATH]{};
-    const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", buffer, MAX_PATH);
-    if (length == 0 || length >= MAX_PATH) {
-        return {};
-    }
-    wstring path(buffer, length);
-    path += L"\\Segah";
-    CreateDirectoryW(path.c_str(), nullptr);
-    path += L"\\today.json";
-    return path;
-}
-
-bool ReadCacheFile(std::string& body) {
-    const wstring path = CacheFilePath();
-    if (path.empty()) {
-        return false;
-    }
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        return false;
-    }
-    LARGE_INTEGER size{};
-    if ((GetFileSizeEx(file, &size) == 0) || size.QuadPart <= 0 ||
-        size.QuadPart > 4LL * 1024 * 1024) {
-        CloseHandle(file);
-        return false;
-    }
-    body.resize(static_cast<size_t>(size.QuadPart));
-    DWORD read = 0;
-    const bool ok =
-        ReadFile(file, body.data(), static_cast<DWORD>(body.size()), &read, nullptr) != 0;
-    CloseHandle(file);
-    if (!ok) {
-        return false;
-    }
-    body.resize(read);
-    return !body.empty();
-}
-
-bool WriteCacheFile(const std::string& body) {
-    const wstring path = CacheFilePath();
-    if (path.empty() || body.empty()) {
-        return false;
-    }
-    const wstring temporary = path + L".tmp";
-    HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                              FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        return false;
-    }
-    DWORD written = 0;
-    const bool ok =
-        WriteFile(file, body.data(), static_cast<DWORD>(body.size()), &written, nullptr) != 0 &&
-        written == body.size();
-    CloseHandle(file);
-    if (ok && (MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) != 0)) {
-        return true;
-    }
-    DeleteFileW(temporary.c_str());
-    return false;
+    return ParseTodayHtml(body, requested, out);
 }
 
 // A tiny JSON tree and reader: the cache file is written by this app itself, so
@@ -1284,6 +1166,8 @@ std::string EncodeSnapshotJson(const CalendarSnapshot& snapshot) {
         AppendJsonString(json, snapshot.occasions[index].text);
         json += ", \"url\": ";
         AppendJsonString(json, snapshot.occasions[index].url);
+        json += ", \"holiday\": ";
+        json += snapshot.occasions[index].holiday ? "true" : "false";
         json += '}';
     }
     if (!snapshot.occasions.empty()) {
@@ -1334,7 +1218,11 @@ bool DecodeSnapshotJson(const JsonValue& root, CalendarSnapshot& out) {
             url->kind != JsonValue::Kind::String) {
             return false;
         }
-        snapshot.occasions.push_back(Occasion{text->string, url->string});
+        const JsonValue* itemHoliday = item.Find(L"holiday");
+        const bool isHoliday =
+            itemHoliday != nullptr && itemHoliday->kind == JsonValue::Kind::Boolean &&
+            itemHoliday->boolean;
+        snapshot.occasions.push_back(Occasion{text->string, url->string, isHoliday});
     }
     snapshot.valid = true;
     out = std::move(snapshot);
@@ -1345,7 +1233,7 @@ void WriteCachedSnapshot(const CalendarSnapshot& snapshot) {
     if (!snapshot.valid) {
         return;
     }
-    WriteCacheFile(EncodeSnapshotJson(snapshot));
+    platform::WriteCacheFile(EncodeSnapshotJson(snapshot));
 }
 
 bool SameDate(const Date& a, const Date& b) {
@@ -1364,32 +1252,31 @@ struct CalendarService::Impl {
     bool busy = false;
     int failures = 0;
     Date pendingDate{};
-    ULONGLONG lastAttempt = 0;
+    std::uint64_t lastAttempt = 0;
     CalendarSnapshot snapshot;
+    std::function<void()> onUpdate;
 
     // Restores the cached data when it belongs to today, so a restart on the
     // same day neither downloads nor parses the page again.
-    void LoadCachedDay() {
-        SYSTEMTIME localTime{};
-        GetLocalTime(&localTime);
-        const Date gregorian{localTime.wYear, localTime.wMonth, localTime.wDay};
+    bool LoadCachedDay() {
+        const Date gregorian = LocalGregorianDate();
         const Date today = GregorianToJalali(gregorian.year, gregorian.month, gregorian.day);
         if (today.year == 0) {
-            return;
+            return false;
         }
         std::string body;
-        if (!ReadCacheFile(body)) {
-            return;
+        if (!platform::ReadCacheFile(body)) {
+            return false;
         }
-        JsonValue root;
         CalendarSnapshot result;
-        if (!JsonReader(body).Read(root) || !DecodeSnapshotJson(root, result)) {
-            return;
+        if (!DecodeCalendarSnapshotJson(body, result)) {
+            return false;
         }
         if (!SameDate(result.gregorian, gregorian) || !SameDate(result.jalali, today)) {
-            return;
+            return false;
         }
         snapshot = std::move(result);
+        return true;
     }
 
     void Run() {
@@ -1404,7 +1291,7 @@ struct CalendarService::Impl {
                 date = pendingDate;
                 pending = false;
                 busy = true;
-                lastAttempt = GetTickCount64();
+                lastAttempt = MonotonicMillis();
             }
 
             CalendarSnapshot result;
@@ -1414,16 +1301,23 @@ struct CalendarService::Impl {
                 WriteCachedSnapshot(result);
             }
 
-            std::lock_guard<std::mutex> const lock(mutex);
-            busy = false;
-            if (stop) {
-                return;
+            std::function<void()> callback;
+            {
+                std::lock_guard<std::mutex> const lock(mutex);
+                busy = false;
+                if (stop) {
+                    return;
+                }
+                if (success) {
+                    snapshot = std::move(result);
+                    failures = 0;
+                    callback = onUpdate;
+                } else {
+                    ++failures;
+                }
             }
-            if (success) {
-                snapshot = std::move(result);
-                failures = 0;
-            } else {
-                ++failures;
+            if (callback) {
+                callback();
             }
         }
     }
@@ -1436,14 +1330,22 @@ CalendarService::~CalendarService() {
 }
 
 void CalendarService::Start() {
-    std::lock_guard<std::mutex> const lock(impl_->mutex);
-    if (impl_->started) {
-        return;
+    std::function<void()> callback;
+    {
+        std::lock_guard<std::mutex> const lock(impl_->mutex);
+        if (impl_->started) {
+            return;
+        }
+        impl_->started = true;
+        impl_->stop = false;
+        if (impl_->LoadCachedDay()) {
+            callback = impl_->onUpdate;
+        }
+        impl_->worker = std::thread([impl = impl_.get()] { impl->Run(); });
     }
-    impl_->started = true;
-    impl_->stop = false;
-    impl_->LoadCachedDay();
-    impl_->worker = std::thread([impl = impl_.get()] { impl->Run(); });
+    if (callback) {
+        callback();
+    }
 }
 
 void CalendarService::Stop() {
@@ -1466,9 +1368,7 @@ void CalendarService::Stop() {
 }
 
 void CalendarService::RequestToday() {
-    SYSTEMTIME localTime{};
-    GetLocalTime(&localTime);
-    const Date gregorian{localTime.wYear, localTime.wMonth, localTime.wDay};
+    const Date gregorian = LocalGregorianDate();
     const Date today = GregorianToJalali(gregorian.year, gregorian.month, gregorian.day);
     if (today.year == 0) {
         return;
@@ -1484,18 +1384,39 @@ void CalendarService::RequestToday() {
     if ((impl_->pending || impl_->busy) && SameDate(impl_->pendingDate, today)) {
         return;
     }
-    const ULONGLONG now = GetTickCount64();
-    ULONGLONG retryDelayMs = 60ULL * 1000;
+    const std::uint64_t now = MonotonicMillis();
+    std::uint64_t retryDelayMs = 60ULL * 1000;
     if (impl_->failures > 0) {
         // Retry a failed request quickly at first (2s, 4s, ...) so a network
         // that comes up after login is picked up while the user is hovering,
         // then back off to the regular minute.
         const unsigned int shift = static_cast<unsigned int>(std::min(impl_->failures - 1, 5));
-        retryDelayMs = std::min<ULONGLONG>(60ULL * 1000, 2000ULL << shift);
+        retryDelayMs = std::min<std::uint64_t>(60ULL * 1000, 2000ULL << shift);
     }
     if (impl_->lastAttempt != 0 && now - impl_->lastAttempt < retryDelayMs) {
         return;
     }
+    impl_->pendingDate = today;
+    impl_->pending = true;
+    impl_->condition.notify_one();
+}
+
+void CalendarService::ForceRefresh() {
+    const Date gregorian = LocalGregorianDate();
+    const Date today = GregorianToJalali(gregorian.year, gregorian.month, gregorian.day);
+    if (today.year == 0) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> const lock(impl_->mutex);
+    if (!impl_->started || impl_->stop) {
+        return;
+    }
+    if (impl_->busy && SameDate(impl_->pendingDate, today)) {
+        return;
+    }
+    impl_->failures = 0;
+    impl_->lastAttempt = 0;
     impl_->pendingDate = today;
     impl_->pending = true;
     impl_->condition.notify_one();
@@ -1506,9 +1427,34 @@ CalendarSnapshot CalendarService::Snapshot() const {
     return impl_->snapshot;
 }
 
+void CalendarService::SetOnUpdate(std::function<void()> callback) {
+    std::lock_guard<std::mutex> const lock(impl_->mutex);
+    impl_->onUpdate = std::move(callback);
+}
+
 bool CalendarService::IsPending() const {
     std::lock_guard<std::mutex> const lock(impl_->mutex);
     return impl_->pending || impl_->busy;
+}
+
+bool ParseTodayHtml(std::string_view utf8Html, const Date& requested, CalendarSnapshot& out) {
+    wstring html;
+    if (!Utf8ToWide(utf8Html, html)) {
+        return false;
+    }
+    return ParseTodayPage(html, requested, out);
+}
+
+std::string EncodeCalendarSnapshotJson(const CalendarSnapshot& snapshot) {
+    return EncodeSnapshotJson(snapshot);
+}
+
+bool DecodeCalendarSnapshotJson(std::string_view jsonText, CalendarSnapshot& out) {
+    JsonValue root;
+    if (!JsonReader(jsonText).Read(root)) {
+        return false;
+    }
+    return DecodeSnapshotJson(root, out);
 }
 
 }  // namespace segah

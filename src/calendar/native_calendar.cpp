@@ -1,5 +1,6 @@
 #include "native_calendar.hpp"
-#include <windows.h>
+
+#include <ctime>
 
 #include "jalali.hpp"
 
@@ -86,12 +87,17 @@ std::wstring WeekdayName(const Date& date) {
 }
 
 Date LocalGregorian() {
-    SYSTEMTIME localTime{};
-    GetLocalTime(&localTime);
+    const std::time_t now = std::time(nullptr);
+    std::tm localTime{};
+#ifdef _WIN32
+    localtime_s(&localTime, &now);
+#else
+    localtime_r(&now, &localTime);
+#endif
     return Date{
-        static_cast<int>(localTime.wYear),
-        static_cast<int>(localTime.wMonth),
-        static_cast<int>(localTime.wDay),
+        localTime.tm_year + 1900,
+        localTime.tm_mon + 1,
+        localTime.tm_mday,
     };
 }
 

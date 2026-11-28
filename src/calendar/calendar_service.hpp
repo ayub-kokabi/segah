@@ -1,7 +1,9 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "jalali.hpp"
@@ -43,7 +45,12 @@ public:
     void Start();
     void Stop();
     void RequestToday();
+    void ForceRefresh();
     CalendarSnapshot Snapshot() const;
+
+    // Optional notification invoked on the worker thread (or inside Start()
+    // when a cached day is restored) whenever Snapshot() is updated.
+    void SetOnUpdate(std::function<void()> callback);
 
     // True while a request is queued or in flight, i.e. the UI may receive a
     // snapshot change at any moment.
@@ -53,5 +60,12 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+// Parses a UTF-8 HTML response from https://www.time.ir/today into a snapshot.
+bool ParseTodayHtml(std::string_view utf8Html, const Date& requested, CalendarSnapshot& out);
+
+// Serializes and deserializes the daily JSON cache format.
+std::string EncodeCalendarSnapshotJson(const CalendarSnapshot& snapshot);
+bool DecodeCalendarSnapshotJson(std::string_view jsonText, CalendarSnapshot& out);
 
 }  // namespace segah

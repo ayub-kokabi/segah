@@ -1,7 +1,8 @@
 #include "jalali.hpp"
 
 #include <array>
-#include <cstdio>
+#include <cwchar>
+#include <iterator>
 
 namespace segah {
 namespace {
@@ -97,7 +98,7 @@ Date GregorianToHijri(int year, int month, int day) {
 
 std::wstring FormatDate(const Date& date) {
     wchar_t buffer[32] = {};
-    swprintf_s(buffer, L"%04d/%02d/%02d", date.year, date.month, date.day);
+    std::swprintf(buffer, std::size(buffer), L"%04d/%02d/%02d", date.year, date.month, date.day);
     return buffer;
 }
 
