@@ -56,12 +56,24 @@ target("segah")
                  "uiautomationcore", "winhttp", "advapi32", "comctl32", "uxtheme")
 target_end()
 
+target("setup_payload_embed")
+    set_kind("binary")
+    set_filename("setup_payload_embed.exe")
+
+    add_files("tools/embed_payload.cpp")
+    add_includedirs("src/setup")
+    add_defines("NOMINMAX", "UNICODE", "_UNICODE", "_WIN32_WINNT=0x0A00",
+                "NTDDI_VERSION=0x0A000006", "_CRT_SECURE_NO_WARNINGS")
+    add_cxflags("/EHsc", "/permissive-", "/Zc:__cplusplus", "/Zc:preprocessor")
+    add_ldflags("/SUBSYSTEM:CONSOLE")
+target_end()
+
 target("setup")
     set_kind("binary")
     set_filename("setup.exe")
     add_rules("mode.debug", "mode.release")
 
-    add_files("src/setup/**.cpp")
+    add_files("src/setup/*.cpp")
     add_files("resources/setup.rc")
 
     add_includedirs("src/setup")
@@ -82,48 +94,17 @@ target("setup")
     add_syslinks("user32", "gdi32", "gdiplus", "shell32", "shlwapi", "ole32",
                  "uuid", "advapi32")
 
-    -- The payload is the release segah.exe appended to setup.exe as an overlay
-    -- by the after_link hook below. It cannot be embedded via .rc because rc
-    -- compilation runs before the segah dependency is linked; after_link runs
-    -- inside the link job which does wait for add_deps. Layout at EOF:
-    -- [segah.exe bytes][magic "SEGAHPY1"][uint64 payload size, little-endian].
-    add_deps("segah")
+    -- Embed the linked segah.exe as a standard RCDATA resource after linking.
+    -- A resource avoids the self-extracting overlay pattern that heuristic AV
+    -- engines flag as a dropper, and rc.exe cannot see the payload earlier
+    -- because it is produced by a dependency target.
+    add_deps("segah", "setup_payload_embed")
 
     after_link(function (target, opt)
-        local payload = path.join(os.projectdir(), "build", "windows", "x64",
-                                 "release", "segah.exe")
-        local exe = target:targetfile()
-        local magic = "SEGAHPY1"
-
-        -- sandbox io.readfile/writefile raise on failure
-        local payloaddata = io.readfile(payload, {encoding = "binary"})
-        local data = io.readfile(exe, {encoding = "binary"})
-
-        -- strip a previously appended payload so rebuilds stay idempotent
-        local keep = #data
-        if #data >= 16 and data:sub(-16, -9) == magic then
-            local size = 0
-            for i = 0, 7 do
-                size = size + data:byte(#data - 7 + i) * 256 ^ i
-            end
-            if size <= keep - 16 then
-                keep = keep - 16 - size
-            end
-        end
-
-        local function u64le(n)
-            local bytes = {}
-            for _ = 1, 8 do
-                bytes[#bytes + 1] = string.char(n % 256)
-                n = math.floor(n / 256)
-            end
-            return table.concat(bytes)
-        end
-
-        -- sandbox io.writefile raises on failure and returns nothing on success
-        io.writefile(exe,
-                     data:sub(1, keep) .. payloaddata .. magic .. u64le(#payloaddata),
-                     {encoding = "binary"})
+        local embed = target:dep("setup_payload_embed")
+        local payload = target:dep("segah")
+        assert(embed and payload, "setup payload dependencies are missing")
+        os.execv(embed:targetfile(), {target:targetfile(), payload:targetfile()})
     end)
 target_end()
 

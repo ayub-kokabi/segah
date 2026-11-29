@@ -3,6 +3,7 @@
 #include <objbase.h>
 #include <shlobj.h>
 
+#include <atomic>
 #include <string>
 #include <thread>
 
@@ -70,12 +71,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     }
 
     const ULONGLONG started = GetTickCount64();
-    std::thread worker([&splash, instance, uninstall, started]() {
+    std::atomic<bool> installOk{false};
+    std::thread worker([&splash, &installOk, instance, uninstall, started]() {
         if (uninstall) {
             segah::setup::Uninstall(
                 [&splash](float progress) { splash.SetTargetProgress(progress); });
+            installOk = true;
         } else {
-            segah::setup::Install(
+            installOk = segah::setup::Install(
                 instance, [&splash](float progress) { splash.SetTargetProgress(progress); });
         }
         const ULONGLONG elapsed = GetTickCount64() - started;
@@ -94,6 +97,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     splash.Destroy();
 
     if (!uninstall) {
+        if (!installOk.load()) {
+            MessageBoxW(nullptr,
+                        L"Segah could not finish installing.\n\n"
+                        L"Close any open Segah window and run setup again. If your antivirus "
+                        L"blocked setup.exe, add it to the allowed list first.",
+                        L"Segah", MB_OK | MB_ICONERROR);
+            return 1;
+        }
         const std::wstring dir = InstallDir();
         if (!dir.empty()) {
             LaunchApp(dir + L"\\" + segah::setup::kAppExeName);

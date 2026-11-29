@@ -5,7 +5,6 @@
 #include <shobjidl.h>
 
 #include <algorithm>
-#include <cstring>
 #include <string>
 #include <vector>
 
@@ -77,109 +76,92 @@ bool EnsureDirectory(const std::wstring& path) {
 
 namespace {
 
-// Trailer appended after the payload by the after_link step in xmake.lua:
-// 8-byte magic followed by the payload size as a little-endian uint64.
-constexpr char kPayloadMagic[] = "SEGAHPY1";
-constexpr size_t kPayloadMagicSize = 8;
-constexpr size_t kPayloadTrailerSize = 16;
-
-bool ReadFully(HANDLE file, void* buffer, DWORD size) {
-    BYTE* cursor = static_cast<BYTE*>(buffer);
-    DWORD remaining = size;
-    while (remaining > 0) {
-        DWORD read = 0;
-        if (!ReadFile(file, cursor, remaining, &read, nullptr) || read == 0) {
-            return false;
+// Closing the running app is required before replacing its image. Ask its
+// hidden message window to shut down normally first; the force-kill fallback
+// is only for a hung or unresponsive instance.
+void StopRunningApp() {
+    bool sawWindow = false;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        HWND window = FindWindowW(L"SegahMessageWindow", nullptr);
+        if (window == nullptr) {
+            if (!sawWindow) {
+                return;
+            }
+            break;
         }
-        cursor += read;
-        remaining -= read;
+        sawWindow = true;
+
+        DWORD processId = 0;
+        GetWindowThreadProcessId(window, &processId);
+        HANDLE process =
+            processId != 0 ? OpenProcess(SYNCHRONIZE, FALSE, processId) : nullptr;
+        PostMessageW(window, WM_CLOSE, 0, 0);
+        if (process == nullptr) {
+            break;
+        }
+        // Wait for the process, not just the window: the image section is not
+        // released until the last thread has exited.
+        WaitForSingleObject(process, 5000);
+        CloseHandle(process);
+        if (FindWindowW(L"SegahMessageWindow", nullptr) == nullptr) {
+            return;
+        }
     }
-    return true;
+
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESHOWWINDOW;
+    startup.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION process{};
+    wchar_t command[] = L"taskkill /f /im segah.exe";
+    if (CreateProcessW(nullptr, command, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
+                       nullptr, &startup, &process)) {
+        WaitForSingleObject(process.hProcess, 5000);
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    }
 }
 
 }  // namespace
 
-// Writes the segah.exe payload appended to this setup.exe (see after_link in
-// xmake.lua) to dest, reporting byte progress in [0, weight].
+// Writes the segah.exe payload embedded as RCDATA in this setup.exe (see the
+// after_link step in xmake.lua) to dest, reporting byte progress in [0, weight].
 bool WritePayload(const std::wstring& dest, float weight, const ProgressCallback& progress) {
-    wchar_t modulePath[MAX_PATH]{};
-    if (GetModuleFileNameW(nullptr, modulePath, MAX_PATH) == 0) {
+    const HRSRC resource =
+        FindResourceW(nullptr, MAKEINTRESOURCEW(kPayloadResourceId), RT_RCDATA);
+    if (resource == nullptr) {
         return false;
     }
-    HANDLE file = CreateFileW(modulePath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        return false;
-    }
-
-    LARGE_INTEGER fileSize{};
-    bool ok = GetFileSizeEx(file, &fileSize) != FALSE && fileSize.QuadPart >= kPayloadTrailerSize;
-    BYTE trailer[kPayloadTrailerSize]{};
-    uint64_t payloadSize = 0;
-    if (ok) {
-        LARGE_INTEGER tail{};
-        tail.QuadPart = -static_cast<LONGLONG>(kPayloadTrailerSize);
-        ok = SetFilePointerEx(file, tail, nullptr, FILE_END) &&
-             ReadFully(file, trailer, sizeof(trailer));
-    }
-    if (ok && std::memcmp(trailer, kPayloadMagic, kPayloadMagicSize) == 0) {
-        for (size_t i = kPayloadMagicSize; i < kPayloadTrailerSize; ++i) {
-            payloadSize |= static_cast<uint64_t>(trailer[i])
-                           << (8 * static_cast<int>(i - kPayloadMagicSize));
-        }
-        const int64_t payloadOffset = fileSize.QuadPart -
-                                      static_cast<int64_t>(kPayloadTrailerSize) -
-                                      static_cast<int64_t>(payloadSize);
-        ok = payloadOffset >= 0;
-        if (ok) {
-            // Sanity check: the payload must start with an MZ header.
-            WORD mz = 0;
-            LARGE_INTEGER offset{};
-            offset.QuadPart = payloadOffset;
-            ok = SetFilePointerEx(file, offset, nullptr, FILE_BEGIN) &&
-                 ReadFully(file, &mz, sizeof(mz)) && mz == 0x5A4D;
-        }
-        if (ok) {
-            LARGE_INTEGER offset{};
-            offset.QuadPart = payloadOffset;
-            ok = SetFilePointerEx(file, offset, nullptr, FILE_BEGIN);
-        }
-    } else {
-        ok = false;
-    }
-    if (!ok) {
-        CloseHandle(file);
+    const DWORD payloadSize = SizeofResource(nullptr, resource);
+    const HGLOBAL loaded = LoadResource(nullptr, resource);
+    const auto* payload = static_cast<const BYTE*>(LockResource(loaded));
+    if (payload == nullptr || payloadSize < 2 || payload[0] != 'M' || payload[1] != 'Z') {
         return false;
     }
 
     HANDLE out = CreateFileW(dest.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                              FILE_ATTRIBUTE_NORMAL, nullptr);
     if (out == INVALID_HANDLE_VALUE) {
-        CloseHandle(file);
         return false;
     }
 
-    uint64_t remaining = payloadSize;
-    BYTE buffer[64 * 1024];
+    DWORD offset = 0;
     bool written_ok = true;
-    while (remaining > 0) {
+    while (offset < payloadSize) {
         const DWORD chunk =
-            static_cast<DWORD>((std::min)(remaining, static_cast<uint64_t>(sizeof(buffer))));
-        DWORD read = 0;
-        if (!ReadFile(file, buffer, chunk, &read, nullptr) || read == 0) {
-            written_ok = false;
-            break;
-        }
+            (std::min)(payloadSize - offset, static_cast<DWORD>(64U * 1024U));
         DWORD written = 0;
-        if (!WriteFile(out, buffer, read, &written, nullptr) || written != read) {
+        if (!WriteFile(out, payload + offset, chunk, &written, nullptr) || written != chunk) {
             written_ok = false;
             break;
         }
-        remaining -= read;
-        progress(weight * (1.0F - static_cast<float>(remaining) / payloadSize));
+        offset += written;
+        progress(weight * (static_cast<float>(offset) / payloadSize));
+    }
+    if (written_ok) {
+        written_ok = FlushFileBuffers(out) != FALSE;
     }
     CloseHandle(out);
-    CloseHandle(file);
     return written_ok;
 }
 
@@ -311,7 +293,30 @@ bool Install(HINSTANCE instance, const ProgressCallback& progress) {
     const std::wstring uninstallerExe = JoinPath(dir, kUninstallExeName);
 
     // Payload copy dominates the bar; the remaining steps share the tail.
-    if (!WritePayload(appExe, 0.80F, report)) {
+    // Write a sidecar first so a failed or antivirus-interrupted copy never
+    // leaves the installed app truncated, then swap it in after stopping the
+    // running image (otherwise Windows reports a sharing violation).
+    const std::wstring stagedExe = JoinPath(dir, L"segah.exe.new");
+    StopRunningApp();
+    DeleteFileW(stagedExe.c_str());
+    if (!WritePayload(stagedExe, 0.80F, report)) {
+        DeleteFileW(stagedExe.c_str());
+        return false;
+    }
+    const DWORD replaceFlags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+    bool replaced =
+        MoveFileExW(stagedExe.c_str(), appExe.c_str(), replaceFlags) != FALSE;
+    if (!replaced) {
+        // The old process may still be releasing its image section; retry
+        // briefly instead of surfacing a Windows sharing-violation dialog.
+        StopRunningApp();
+        for (int attempt = 0; attempt < 20 && !replaced; ++attempt) {
+            Sleep(100);
+            replaced = MoveFileExW(stagedExe.c_str(), appExe.c_str(), replaceFlags) != FALSE;
+        }
+    }
+    if (!replaced) {
+        DeleteFileW(stagedExe.c_str());
         return false;
     }
 
@@ -372,18 +377,7 @@ void Uninstall(const ProgressCallback& progress) {
     };
 
     // A running segah.exe would keep its image locked; stop it first.
-    STARTUPINFOW killStartup{};
-    killStartup.cb = sizeof(killStartup);
-    killStartup.dwFlags = STARTF_USESHOWWINDOW;
-    killStartup.wShowWindow = SW_HIDE;
-    PROCESS_INFORMATION killProcess{};
-    wchar_t killCommand[] = L"taskkill /f /im segah.exe";
-    if (CreateProcessW(nullptr, killCommand, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
-                       nullptr, &killStartup, &killProcess)) {
-        WaitForSingleObject(killProcess.hProcess, 5000);
-        CloseHandle(killProcess.hThread);
-        CloseHandle(killProcess.hProcess);
-    }
+    StopRunningApp();
     report(0.15F);
 
     const std::wstring dir = InstallDir();
