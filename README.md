@@ -10,6 +10,7 @@
 
 ------
 <img src="demo.png" alt="Segah Demo">
+<img src="demo.png" alt="Segah Demo">
 
 
 ## امکانات
