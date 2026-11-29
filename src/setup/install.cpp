@@ -307,10 +307,11 @@ bool Install(HINSTANCE instance, const ProgressCallback& progress) {
     bool replaced =
         MoveFileExW(stagedExe.c_str(), appExe.c_str(), replaceFlags) != FALSE;
     if (!replaced) {
-        // The old process may still be releasing its image section; retry
-        // briefly instead of surfacing a Windows sharing-violation dialog.
+        // The old process may still be releasing its image section, or an
+        // antivirus scan may briefly hold the new file; retry for up to ten
+        // seconds instead of surfacing a Windows sharing-violation dialog.
         StopRunningApp();
-        for (int attempt = 0; attempt < 20 && !replaced; ++attempt) {
+        for (int attempt = 0; attempt < 100 && !replaced; ++attempt) {
             Sleep(100);
             replaced = MoveFileExW(stagedExe.c_str(), appExe.c_str(), replaceFlags) != FALSE;
         }
