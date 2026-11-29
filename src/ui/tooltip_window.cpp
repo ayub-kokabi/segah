@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cwchar>
 #include <iterator>
 #include <string>
@@ -34,7 +35,204 @@ struct EventLayout {
     std::wstring text;
 };
 
-constexpr wchar_t kAboutRowText[] = L"درباره سه‌گاه";
+constexpr wchar_t kGithubUrl[] = L"https://github.com/real-Phraser";
+constexpr wchar_t kLanguageToggleText[] = L"EN/FA";
+constexpr wchar_t kOfflineNoteEnglish[] =
+    L"Time.ir data has not been received; the dates are approximate and calculated with less accuracy.";
+
+// The GitHub mark is the 16 by 16 Octicons path. Direct2D has no path-string
+// parser, so the SVG commands are read here and fed to a geometry sink.
+constexpr char kGithubMarkPath[] =
+    "M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z";
+
+Microsoft::WRL::ComPtr<ID2D1PathGeometry> CreateGithubGeometry(ID2D1Factory1* factory) {
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> geometry;
+    Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+    if (factory == nullptr || FAILED(factory->CreatePathGeometry(geometry.ReleaseAndGetAddressOf())) ||
+        FAILED(geometry->Open(sink.ReleaseAndGetAddressOf()))) {
+        return nullptr;
+    }
+    const std::string path(kGithubMarkPath);
+    size_t pos = 0;
+    const auto isSeparator = [](char c) {
+        return c == ' ' || c == ',' || c == '\t' || c == '\r' || c == '\n';
+    };
+    const auto isNumberStart = [](char c) {
+        return (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '+';
+    };
+    const auto skipSeparators = [&] {
+        while (pos < path.size() && isSeparator(path[pos])) {
+            ++pos;
+        }
+    };
+    const auto readNumber = [&]() -> float {
+        skipSeparators();
+        const size_t start = pos;
+        if (pos < path.size() && (path[pos] == '-' || path[pos] == '+')) {
+            ++pos;
+        }
+        bool seenDot = false;
+        while (pos < path.size()) {
+            const char c = path[pos];
+            if (c >= '0' && c <= '9') {
+                ++pos;
+            } else if (c == '.' && !seenDot) {
+                seenDot = true;
+                ++pos;
+            } else {
+                break;
+            }
+        }
+        return std::strtof(path.substr(start, pos - start).c_str(), nullptr);
+    };
+    const auto readFlag = [&]() -> bool {
+        skipSeparators();
+        if (pos >= path.size()) {
+            return false;
+        }
+        const bool value = path[pos] == '1';
+        ++pos;
+        return value;
+    };
+
+    float currentX = 0.0F;
+    float currentY = 0.0F;
+    float startX = 0.0F;
+    float startY = 0.0F;
+    float controlX = 0.0F;
+    float controlY = 0.0F;
+    char command = 0;
+    bool figureOpen = false;
+    bool previousCubic = false;
+    bool valid = true;
+    while (valid) {
+        skipSeparators();
+        if (pos >= path.size()) {
+            break;
+        }
+        const char c = path[pos];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+            command = c;
+            ++pos;
+        } else if (!isNumberStart(c)) {
+            valid = false;
+            break;
+        }
+        const bool relative = command >= 'a' && command <= 'z';
+        const char upper = relative ? static_cast<char>(command - 'a' + 'A') : command;
+        const float offsetX = relative ? currentX : 0.0F;
+        const float offsetY = relative ? currentY : 0.0F;
+        switch (upper) {
+            case 'M': {
+                const float x = readNumber() + offsetX;
+                const float y = readNumber() + offsetY;
+                if (figureOpen) {
+                    sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                }
+                sink->BeginFigure(D2D1::Point2F(x, y), D2D1_FIGURE_BEGIN_FILLED);
+                figureOpen = true;
+                currentX = startX = x;
+                currentY = startY = y;
+                command = relative ? 'l' : 'L';
+                previousCubic = false;
+                break;
+            }
+            case 'L': {
+                const float x = readNumber() + offsetX;
+                const float y = readNumber() + offsetY;
+                sink->AddLine(D2D1::Point2F(x, y));
+                currentX = x;
+                currentY = y;
+                previousCubic = false;
+                break;
+            }
+            case 'H': {
+                const float x = readNumber() + offsetX;
+                sink->AddLine(D2D1::Point2F(x, currentY));
+                currentX = x;
+                previousCubic = false;
+                break;
+            }
+            case 'V': {
+                const float y = readNumber() + offsetY;
+                sink->AddLine(D2D1::Point2F(currentX, y));
+                currentY = y;
+                previousCubic = false;
+                break;
+            }
+            case 'C': {
+                const float x1 = readNumber() + offsetX;
+                const float y1 = readNumber() + offsetY;
+                const float x2 = readNumber() + offsetX;
+                const float y2 = readNumber() + offsetY;
+                const float x = readNumber() + offsetX;
+                const float y = readNumber() + offsetY;
+                sink->AddBezier(D2D1::BezierSegment(D2D1::Point2F(x1, y1), D2D1::Point2F(x2, y2),
+                                                    D2D1::Point2F(x, y)));
+                controlX = x2;
+                controlY = y2;
+                currentX = x;
+                currentY = y;
+                previousCubic = true;
+                break;
+            }
+            case 'S': {
+                const float x2 = readNumber() + offsetX;
+                const float y2 = readNumber() + offsetY;
+                const float x = readNumber() + offsetX;
+                const float y = readNumber() + offsetY;
+                const float x1 = previousCubic ? 2.0F * currentX - controlX : currentX;
+                const float y1 = previousCubic ? 2.0F * currentY - controlY : currentY;
+                sink->AddBezier(D2D1::BezierSegment(D2D1::Point2F(x1, y1), D2D1::Point2F(x2, y2),
+                                                    D2D1::Point2F(x, y)));
+                controlX = x2;
+                controlY = y2;
+                currentX = x;
+                currentY = y;
+                previousCubic = true;
+                break;
+            }
+            case 'A': {
+                const float rx = readNumber();
+                const float ry = readNumber();
+                const float rotation = readNumber();
+                const bool largeArc = readFlag();
+                const bool sweep = readFlag();
+                const float x = readNumber() + offsetX;
+                const float y = readNumber() + offsetY;
+                sink->AddArc(D2D1::ArcSegment(
+                    D2D1::Point2F(x, y), D2D1::SizeF(rx, ry), rotation,
+                    sweep ? D2D1_SWEEP_DIRECTION_CLOCKWISE : D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                    largeArc ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL));
+                currentX = x;
+                currentY = y;
+                previousCubic = false;
+                break;
+            }
+            case 'Z': {
+                if (figureOpen) {
+                    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                    figureOpen = false;
+                }
+                currentX = startX;
+                currentY = startY;
+                previousCubic = false;
+                command = 0;
+                break;
+            }
+            default:
+                valid = false;
+                break;
+        }
+    }
+    if (valid && figureOpen) {
+        sink->EndFigure(D2D1_FIGURE_END_OPEN);
+    }
+    if (!valid || FAILED(sink->Close())) {
+        return nullptr;
+    }
+    return geometry;
+}
 
 // Shown when today's page was never downloaded or parsed, so the dates and the
 // events come from the local conversion rather than from time.ir.
@@ -133,11 +331,15 @@ void TooltipWindow::Destroy() {
     device_ = nullptr;
     links_.clear();
     hoveredLink_ = -1;
-    hoveredAbout_ = false;
+    hoveredGithub_ = false;
+    hoveredLang_ = false;
 }
 
-bool TooltipWindow::Render(const PopoverContent& content, const RECT& clock, const RECT& monitor,
+bool TooltipWindow::Render(const PopoverContent& source, const RECT& clock, const RECT& monitor,
                            UINT dpi) {
+    // The stored content is Persian; in English mode the labels are swapped on a copy.
+    PopoverContent content = source;
+    ApplyLanguage(content, english_);
     ID2D1DeviceContext* const context = surface_.Context();
     ID2D1Factory1* const d2dFactory = device_->D2DFactory();
     IDWriteFactory5* const dwriteFactory = device_->TextFactory();
@@ -160,11 +362,20 @@ bool TooltipWindow::Render(const PopoverContent& content, const RECT& clock, con
     const int holidayHeight = std::max(16, static_cast<int>(std::lround(21.0F * s)));
     const int holidayGap = std::max(2, static_cast<int>(std::lround(3.0F * s)));
 
+    // English mode keeps Western digits; Persian mode writes them in Persian.
+    const auto digits = [this](const std::wstring& text) -> std::wstring {
+        return english_ ? text : ToPersianDigits(text);
+    };
     std::vector<DateRow> rows;
-    rows.push_back({ToPersianDigits(FormatDate(content.jalali)), content.jalaliMonthName});
-    rows.push_back({ToPersianDigits(FormatDate(content.gregorian)), content.gregorianMonthName});
+    // The requested Shahanshahi year uses the modern 1180-year offset:
+    // Jalali 1405 is displayed as 2585. Month and day follow the Jalali date.
+    Date shahanshahi = content.jalali;
+    shahanshahi.year += 1180;
+    rows.push_back({digits(FormatDate(shahanshahi)), content.jalaliMonthName});
+    rows.push_back({digits(FormatDate(content.jalali)), content.jalaliMonthName});
+    rows.push_back({digits(FormatDate(content.gregorian)), content.gregorianMonthName});
     if (content.hasHijri) {
-        rows.push_back({ToPersianDigits(FormatDate(content.hijri)), content.hijriMonthName});
+        rows.push_back({digits(FormatDate(content.hijri)), content.hijriMonthName});
     }
 
     const auto dateFormat = device_->CreateTextFormat(
@@ -244,10 +455,12 @@ bool TooltipWindow::Render(const PopoverContent& content, const RECT& clock, con
     const int noteGap = std::max(4, static_cast<int>(std::lround(7.0F * s)));
     int noteHeight = 0;
     Microsoft::WRL::ComPtr<IDWriteTextLayout> noteLayout;
+    const std::wstring noteText =
+        english_ ? std::wstring(kOfflineNoteEnglish) : std::wstring(kOfflineNote);
     if (!content.fromApi) {
         const float noteWidth = static_cast<float>(bodyWidth - (padding * 2));
         if (SUCCEEDED(dwriteFactory->CreateTextLayout(
-                kOfflineNote, static_cast<UINT32>(std::size(kOfflineNote) - 1), noteFormat.Get(),
+                noteText.c_str(), static_cast<UINT32>(noteText.size()), noteFormat.Get(),
                 noteWidth, 4096.0F, noteLayout.ReleaseAndGetAddressOf())) &&
             noteLayout != nullptr) {
             DWRITE_TEXT_METRICS metrics{};
@@ -385,13 +598,50 @@ bool TooltipWindow::Render(const PopoverContent& content, const RECT& clock, con
         static_cast<float>(bodyLeft_ + bodyWidth), static_cast<float>(bodyTop_ + bodyHeight));
     const D2D1_ROUNDED_RECT bodyShape = D2D1::RoundedRect(bodyRect, radius_, radius_);
 
-    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> const bodyBrush =
-        CreateCardBrush(context, bodyRect);
-    if (bodyBrush == nullptr) {
-        context->EndDraw();
-        return false;
+    // The glass theme is a translucent tint with a soft sheen across the top, so
+    // the desktop shows through the card. The solid themes keep their own fills.
+    const D2D1_COLOR_F glassTint = darkTheme_ ? Color(24, 28, 36, 0.58F) : Color(255, 255, 255, 0.55F);
+    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> bodyBrush;
+    if (!darkTheme_ && !glassTheme_) {
+        bodyBrush = CreateCardBrush(context, bodyRect);
     }
-    context->FillRoundedRectangle(bodyShape, bodyBrush.Get());
+    if (glassTheme_) {
+        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> glassBrush;
+        if (FAILED(context->CreateSolidColorBrush(glassTint, glassBrush.ReleaseAndGetAddressOf()))) {
+            context->EndDraw();
+            return false;
+        }
+        context->FillRoundedRectangle(bodyShape, glassBrush.Get());
+        const D2D1_GRADIENT_STOP sheenStops[2] = {
+            {0.0F, Color(255, 255, 255, darkTheme_ ? 0.14F : 0.6F)},
+            {0.55F, Color(255, 255, 255, 0.0F)},
+        };
+        Microsoft::WRL::ComPtr<ID2D1GradientStopCollection> sheenStopCollection;
+        Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> sheenBrush;
+        if (SUCCEEDED(context->CreateGradientStopCollection(sheenStops, 2, D2D1_GAMMA_1_0,
+                                                            D2D1_EXTEND_MODE_CLAMP,
+                                                            sheenStopCollection.ReleaseAndGetAddressOf())) &&
+            SUCCEEDED(context->CreateLinearGradientBrush(
+                D2D1::LinearGradientBrushProperties(D2D1::Point2F(bodyRect.left, bodyRect.top),
+                                                    D2D1::Point2F(bodyRect.left, bodyRect.bottom)),
+                sheenStopCollection.Get(), sheenBrush.ReleaseAndGetAddressOf()))) {
+            context->FillRoundedRectangle(bodyShape, sheenBrush.Get());
+        }
+    } else if (darkTheme_) {
+        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> darkBodyBrush;
+        if (FAILED(context->CreateSolidColorBrush(Color(27, 29, 34, 0.98F),
+                                                  darkBodyBrush.ReleaseAndGetAddressOf()))) {
+            context->EndDraw();
+            return false;
+        }
+        context->FillRoundedRectangle(bodyShape, darkBodyBrush.Get());
+    } else {
+        if (bodyBrush == nullptr) {
+            context->EndDraw();
+            return false;
+        }
+        context->FillRoundedRectangle(bodyShape, bodyBrush.Get());
+    }
 
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> borderBrush;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> textBrush;
@@ -400,20 +650,22 @@ bool TooltipWindow::Render(const PopoverContent& content, const RECT& clock, con
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> separatorBrush;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> linkBrush;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> dayNumberBrush;
-    if (FAILED(context->CreateSolidColorBrush(Color(221, 211, 196),
-                                              borderBrush.ReleaseAndGetAddressOf())) ||
-        FAILED(context->CreateSolidColorBrush(Color(37, 33, 28),
-                                              textBrush.ReleaseAndGetAddressOf())) ||
-        FAILED(context->CreateSolidColorBrush(Color(63, 57, 49),
-                                              occasionBrush.ReleaseAndGetAddressOf())) ||
-        FAILED(context->CreateSolidColorBrush(Color(190, 43, 43),
-                                              holidayBrush.ReleaseAndGetAddressOf())) ||
-        FAILED(context->CreateSolidColorBrush(Color(231, 223, 211),
-                                              separatorBrush.ReleaseAndGetAddressOf())) ||
-        FAILED(context->CreateSolidColorBrush(Color(150, 94, 42),
-                                              linkBrush.ReleaseAndGetAddressOf())) ||
-        FAILED(context->CreateSolidColorBrush(Color(168, 128, 80),
-                                              dayNumberBrush.ReleaseAndGetAddressOf()))) {
+    const D2D1_COLOR_F borderColor =
+        glassTheme_ ? (darkTheme_ ? Color(255, 255, 255, 0.22F) : Color(255, 255, 255, 0.9F))
+                    : (darkTheme_ ? Color(67, 72, 82) : Color(221, 211, 196));
+    const D2D1_COLOR_F textColor = darkTheme_ ? Color(238, 240, 244) : Color(37, 33, 28);
+    const D2D1_COLOR_F occasionColor = darkTheme_ ? Color(202, 207, 216) : Color(63, 57, 49);
+    const D2D1_COLOR_F holidayColor = darkTheme_ ? Color(255, 112, 112) : Color(190, 43, 43);
+    const D2D1_COLOR_F separatorColor = darkTheme_ ? Color(58, 63, 73) : Color(231, 223, 211);
+    const D2D1_COLOR_F linkColor = darkTheme_ ? Color(115, 184, 255) : Color(150, 94, 42);
+    const D2D1_COLOR_F dayColor = darkTheme_ ? Color(130, 178, 235) : Color(168, 128, 80);
+    if (FAILED(context->CreateSolidColorBrush(borderColor, borderBrush.ReleaseAndGetAddressOf())) ||
+        FAILED(context->CreateSolidColorBrush(textColor, textBrush.ReleaseAndGetAddressOf())) ||
+        FAILED(context->CreateSolidColorBrush(occasionColor, occasionBrush.ReleaseAndGetAddressOf())) ||
+        FAILED(context->CreateSolidColorBrush(holidayColor, holidayBrush.ReleaseAndGetAddressOf())) ||
+        FAILED(context->CreateSolidColorBrush(separatorColor, separatorBrush.ReleaseAndGetAddressOf())) ||
+        FAILED(context->CreateSolidColorBrush(linkColor, linkBrush.ReleaseAndGetAddressOf())) ||
+        FAILED(context->CreateSolidColorBrush(dayColor, dayNumberBrush.ReleaseAndGetAddressOf()))) {
         context->EndDraw();
         return false;
     }
@@ -432,7 +684,9 @@ bool TooltipWindow::Render(const PopoverContent& content, const RECT& clock, con
         D2D1::Point2F(static_cast<float>(arrowCenter_), tipY),
     };
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> arrowBrush;
-    const D2D1_COLOR_F arrowColor = above_ ? Color(246, 240, 229) : Color(255, 253, 248);
+    const D2D1_COLOR_F arrowColor = glassTheme_ ? glassTint : darkTheme_ ? Color(27, 29, 34, 0.98F)
+                                               : (above_ ? Color(246, 240, 229)
+                                                         : Color(255, 253, 248));
     if (FAILED(context->CreateSolidColorBrush(arrowColor, arrowBrush.ReleaseAndGetAddressOf()))) {
         context->EndDraw();
         return false;
@@ -460,8 +714,8 @@ bool TooltipWindow::Render(const PopoverContent& content, const RECT& clock, con
     // from the number itself, so a one digit day takes a narrower column than a
     // two digit one, and the number is centred in whatever space that leaves.
     wchar_t dayBuffer[8]{};
-    swprintf_s(dayBuffer, L"%d", content.jalali.day);
-    const std::wstring dayText = ToPersianDigits(dayBuffer);
+    swprintf_s(dayBuffer, L"%d", english_ ? content.gregorian.day : content.jalali.day);
+    const std::wstring dayText = digits(dayBuffer);
     float dayTextWidth = 0.0F;
     float dayTextHeight = 0.0F;
     {
@@ -504,7 +758,9 @@ bool TooltipWindow::Render(const PopoverContent& content, const RECT& clock, con
         const D2D1_RECT_F holidayRect =
             D2D1::RectF(contentLeft, rowTop, right, rowTop + static_cast<float>(holidayHeight));
         const wchar_t* const kHolidayNote = L"امروز تعطیل است";
-        context->DrawText(kHolidayNote, static_cast<UINT32>(std::size(L"امروز تعطیل است") - 1),
+        const std::wstring holidayNote =
+            english_ ? std::wstring(L"Today is a holiday") : std::wstring(kHolidayNote);
+        context->DrawText(holidayNote.c_str(), static_cast<UINT32>(holidayNote.size()),
                           holidayFormat.Get(), holidayRect, holidayBrush.Get(),
                           D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
         rowTop += static_cast<float>(holidayHeight);
@@ -623,16 +879,34 @@ bool TooltipWindow::Render(const PopoverContent& content, const RECT& clock, con
                       separatorBrush.Get(), 1.0F);
     rowTop += 1.0F;
     rowTop += static_cast<float>(aboutTopGap);
-    const float aboutTextWidth = measureWidth(kAboutRowText, aboutFormat.Get());
-    aboutRect_.right = static_cast<LONG>(right);
-    aboutRect_.left = static_cast<LONG>(right - std::max(1.0F, aboutTextWidth + 2.0F));
-    aboutRect_.top = static_cast<LONG>(rowTop);
-    aboutRect_.bottom = static_cast<LONG>(rowTop + static_cast<float>(aboutHeight));
-    const D2D1_RECT_F aboutTextRect =
-        D2D1::RectF(left, rowTop, right, rowTop + static_cast<float>(aboutHeight));
-    context->DrawText(kAboutRowText, static_cast<UINT32>(std::size(kAboutRowText) - 1),
-                      aboutFormat.Get(), aboutTextRect,
-                      hoveredAbout_ ? holidayBrush.Get() : linkBrush.Get(),
+
+    // The footer holds two controls on one line: the GitHub mark in the bottom
+    // left corner and the EN/FA switch in the bottom right corner.
+    const float footerTop = rowTop;
+    const float footerBottom = rowTop + static_cast<float>(aboutHeight);
+    const float iconSize = std::max(12.0F, 14.0F * s);
+    githubRect_.left = static_cast<LONG>(left);
+    githubRect_.top = static_cast<LONG>(footerTop);
+    githubRect_.right = static_cast<LONG>(left + iconSize);
+    githubRect_.bottom = static_cast<LONG>(footerBottom);
+    const auto githubGeometry = CreateGithubGeometry(d2dFactory);
+    if (githubGeometry != nullptr) {
+        const float iconScale = iconSize / 16.0F;
+        const float iconTop = footerTop + (static_cast<float>(aboutHeight) - iconSize) * 0.5F;
+        context->SetTransform(D2D1::Matrix3x2F::Scale(iconScale, iconScale) *
+                              D2D1::Matrix3x2F::Translation(left, iconTop));
+        context->FillGeometry(githubGeometry.Get(), hoveredGithub_ ? holidayBrush.Get() : linkBrush.Get());
+        context->SetTransform(D2D1::Matrix3x2F::Identity());
+    }
+
+    const float languageWidth = measureWidth(kLanguageToggleText, aboutFormat.Get());
+    langRect_.right = static_cast<LONG>(right);
+    langRect_.left = static_cast<LONG>(right - std::max(1.0F, languageWidth + 2.0F));
+    langRect_.top = static_cast<LONG>(footerTop);
+    langRect_.bottom = static_cast<LONG>(footerBottom);
+    context->DrawText(kLanguageToggleText, static_cast<UINT32>(std::size(kLanguageToggleText) - 1),
+                      aboutFormat.Get(), D2D1::RectF(left, footerTop, right, footerBottom),
+                      hoveredLang_ ? holidayBrush.Get() : linkBrush.Get(),
                       D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
 
     if (hoveredLink_ >= static_cast<int>(links_.size())) {
@@ -677,25 +951,33 @@ int TooltipWindow::HitTestLink(POINT screenPoint) const {
 void TooltipWindow::HandleMouseMove(POINT screenPoint) {
     const int hit = HitTestLink(screenPoint);
     POINT point = screenPoint;
-    const bool overAbout = window_ != nullptr && ScreenToClient(window_, &point) != FALSE &&
-                           PtInRect(&aboutRect_, point) != FALSE;
-    if (hit != hoveredLink_ || overAbout != hoveredAbout_) {
+    const bool overControl = window_ != nullptr && ScreenToClient(window_, &point) != FALSE;
+    const bool overGithub = overControl && PtInRect(&githubRect_, point) != FALSE;
+    const bool overLang = overControl && PtInRect(&langRect_, point) != FALSE;
+    if (hit != hoveredLink_ || overGithub != hoveredGithub_ || overLang != hoveredLang_) {
         hoveredLink_ = hit;
-        hoveredAbout_ = overAbout;
+        hoveredGithub_ = overGithub;
+        hoveredLang_ = overLang;
         Refresh();
     }
 
-    SetCursor(LoadCursorW(nullptr, (hit >= 0 || overAbout) ? IDC_HAND : IDC_ARROW));
+    SetCursor(LoadCursorW(nullptr, (hit >= 0 || overGithub || overLang) ? IDC_HAND : IDC_ARROW));
 }
 
 void TooltipWindow::HandleClick(POINT screenPoint) {
     if (window_ != nullptr) {
         POINT point = screenPoint;
-        if (ScreenToClient(window_, &point) != FALSE && PtInRect(&aboutRect_, point) != FALSE) {
-            if (aboutHandler_) {
-                aboutHandler_();
+        if (ScreenToClient(window_, &point) != FALSE) {
+            if (PtInRect(&githubRect_, point) != FALSE) {
+                ShellExecuteW(nullptr, L"open", kGithubUrl, nullptr, nullptr, SW_SHOWNORMAL);
+                return;
             }
-            return;
+            if (PtInRect(&langRect_, point) != FALSE) {
+                if (languageHandler_) {
+                    languageHandler_();
+                }
+                return;
+            }
         }
     }
     const int hit = HitTestLink(screenPoint);
@@ -771,9 +1053,10 @@ LRESULT TooltipWindow::HandleMessage(HWND window, UINT message, WPARAM wParam, L
         case WM_RBUTTONUP:
             return 0;
         case WM_MOUSELEAVE:
-            if (hoveredLink_ >= 0 || hoveredAbout_) {
+            if (hoveredLink_ >= 0 || hoveredGithub_ || hoveredLang_) {
                 hoveredLink_ = -1;
-                hoveredAbout_ = false;
+                hoveredGithub_ = false;
+                hoveredLang_ = false;
                 Refresh();
             }
             return 0;
@@ -808,7 +1091,8 @@ bool TooltipWindow::Show(const PopoverContent& content, const RECT& clock, const
     lastMonitor_ = monitor;
     lastDpi_ = dpi;
     hoveredLink_ = -1;
-    hoveredAbout_ = false;
+    hoveredGithub_ = false;
+    hoveredLang_ = false;
     if (!Render(content, clock, monitor, dpi)) {
         return false;
     }
@@ -850,7 +1134,8 @@ void TooltipWindow::Hide() {
         return;
     }
     hoveredLink_ = -1;
-    hoveredAbout_ = false;
+    hoveredGithub_ = false;
+    hoveredLang_ = false;
     motion_.BeginHide(motion_.alpha(), slideDistance_, above_ ? 1 : -1);
     StartAnimationTimer();
 }
@@ -858,7 +1143,8 @@ void TooltipWindow::Hide() {
 void TooltipWindow::HideNow() {
     StopAnimationTimer();
     hoveredLink_ = -1;
-    hoveredAbout_ = false;
+    hoveredGithub_ = false;
+    hoveredLang_ = false;
     motion_.HideNow();
     if (window_ != nullptr) {
         ShowWindow(window_, SW_HIDE);

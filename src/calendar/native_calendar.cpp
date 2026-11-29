@@ -142,4 +142,36 @@ PopoverContent MakePopoverContent(const CalendarSnapshot& snapshot) {
     return content;
 }
 
+void ApplyLanguage(PopoverContent& content, bool english) {
+    if (!english) {
+        return;
+    }
+    static const wchar_t* const kWeekdays[] = {L"Sunday",   L"Monday", L"Tuesday", L"Wednesday",
+                                               L"Thursday", L"Friday", L"Saturday"};
+    static const wchar_t* const kGregorianMonths[] = {
+        L"January", L"February", L"March",     L"April",   L"May",      L"June",
+        L"July",    L"August",   L"September", L"October", L"November", L"December"};
+    static const wchar_t* const kJalaliMonths[] = {
+        L"Farvardin", L"Ordibehesht", L"Khordad", L"Tir",     L"Mordad", L"Shahrivar",
+        L"Mehr",      L"Aban",        L"Azar",    L"Dey",     L"Bahman", L"Esfand"};
+    static const wchar_t* const kHijriMonths[] = {
+        L"Muharram",         L"Safar",          L"Rabi al-awwal", L"Rabi al-thani",
+        L"Jumada al-awwal",  L"Jumada al-thani", L"Rajab",         L"Sha'ban",
+        L"Ramadan",          L"Shawwal",        L"Dhu al-Qi'dah", L"Dhu al-Hijjah"};
+
+    const int weekday = DayOfWeek(content.gregorian);
+    if (weekday >= 0 && weekday <= 6) {
+        content.weekday = kWeekdays[weekday];
+    }
+    if (content.gregorian.month >= 1 && content.gregorian.month <= 12) {
+        content.gregorianMonthName = kGregorianMonths[content.gregorian.month - 1];
+    }
+    if (content.jalali.month >= 1 && content.jalali.month <= 12) {
+        content.jalaliMonthName = kJalaliMonths[content.jalali.month - 1];
+    }
+    if (content.hijri.month >= 1 && content.hijri.month <= 12) {
+        content.hijriMonthName = kHijriMonths[content.hijri.month - 1];
+    }
+}
+
 }  // namespace segah

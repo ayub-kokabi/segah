@@ -108,6 +108,67 @@ void RememberStartAtLogon(bool enabled) {
     RegCloseKey(key);
 }
 
+constexpr wchar_t kDarkThemeValue[] = L"DarkTheme";
+
+bool DarkThemePreferred() {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kSettingsKeyPath, 0, KEY_QUERY_VALUE, &key) !=
+        ERROR_SUCCESS) {
+        return true;
+    }
+    DWORD value = 1;
+    DWORD bytes = sizeof(value);
+    DWORD type = 0;
+    const LONG status = RegQueryValueExW(key, kDarkThemeValue, nullptr, &type,
+                                         reinterpret_cast<BYTE*>(&value), &bytes);
+    RegCloseKey(key);
+    return status != ERROR_SUCCESS || type != REG_DWORD || bytes != sizeof(value) || value != 0;
+}
+
+void RememberDarkTheme(bool enabled) {
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsKeyPath, 0, nullptr, 0, KEY_SET_VALUE, nullptr,
+                        &key, nullptr) != ERROR_SUCCESS) {
+        return;
+    }
+    const DWORD value = enabled ? 1 : 0;
+    RegSetValueExW(key, kDarkThemeValue, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value),
+                   sizeof(value));
+    RegCloseKey(key);
+}
+
+constexpr wchar_t kGlassThemeValue[] = L"GlassTheme";
+constexpr wchar_t kEnglishValue[] = L"EnglishLanguage";
+
+bool ReadFlag(const wchar_t* name, bool fallback) {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kSettingsKeyPath, 0, KEY_QUERY_VALUE, &key) !=
+        ERROR_SUCCESS) {
+        return fallback;
+    }
+    DWORD value = 0;
+    DWORD bytes = sizeof(value);
+    DWORD type = 0;
+    const LONG status =
+        RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<BYTE*>(&value), &bytes);
+    RegCloseKey(key);
+    if (status != ERROR_SUCCESS || type != REG_DWORD || bytes != sizeof(value)) {
+        return fallback;
+    }
+    return value != 0;
+}
+
+void WriteFlag(const wchar_t* name, bool enabled) {
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsKeyPath, 0, nullptr, 0, KEY_SET_VALUE, nullptr,
+                        &key, nullptr) != ERROR_SUCCESS) {
+        return;
+    }
+    const DWORD value = enabled ? 1 : 0;
+    RegSetValueExW(key, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value), sizeof(value));
+    RegCloseKey(key);
+}
+
 bool SameOccasions(const std::vector<Occasion>& a, const std::vector<Occasion>& b) {
     if (a.size() != b.size()) {
         return false;
@@ -242,7 +303,17 @@ bool ClockApp::Initialize() {
     if (!tooltip_.Create(graphics_, instance_)) {
         return false;
     }
-    tooltip_.SetAboutHandler([this] { ShowAbout(); });
+    darkTheme_ = DarkThemePreferred();
+    glassTheme_ = ReadFlag(kGlassThemeValue, false);
+    englishLanguage_ = ReadFlag(kEnglishValue, false);
+    tooltip_.SetDarkTheme(darkTheme_);
+    tooltip_.SetGlassTheme(glassTheme_);
+    tooltip_.SetEnglish(englishLanguage_);
+    tooltip_.SetLanguageHandler([this] {
+        englishLanguage_ = !englishLanguage_;
+        WriteFlag(kEnglishValue, englishLanguage_);
+        tooltip_.SetEnglish(englishLanguage_);
+    });
     if (!about_.Create(graphics_, instance_)) {
         return false;
     }
@@ -351,6 +422,21 @@ LRESULT ClockApp::HandleMessage(HWND window, UINT message, WPARAM wParam, LPARAM
             return 0;
         case WM_COMMAND:
             switch (LOWORD(wParam)) {
+                case kTrayDarkThemeCommand:
+                    darkTheme_ = !darkTheme_;
+                    RememberDarkTheme(darkTheme_);
+                    tooltip_.SetDarkTheme(darkTheme_);
+                    break;
+                case kTrayGlassThemeCommand:
+                    glassTheme_ = !glassTheme_;
+                    WriteFlag(kGlassThemeValue, glassTheme_);
+                    tooltip_.SetGlassTheme(glassTheme_);
+                    break;
+                case kTrayEnglishCommand:
+                    englishLanguage_ = !englishLanguage_;
+                    WriteFlag(kEnglishValue, englishLanguage_);
+                    tooltip_.SetEnglish(englishLanguage_);
+                    break;
                 case kTrayAboutCommand:
                     ShowAbout();
                     break;
@@ -733,6 +819,12 @@ void ClockApp::ShowTrayMenu() {
     }
     // "Exit" is English, so a leading left-to-right mark keeps it readable in
     // the right-to-left menu instead of letting the label flip.
+    AppendMenuW(menu, MF_STRING | (darkTheme_ ? MF_CHECKED : MF_UNCHECKED),
+                kTrayDarkThemeCommand, L"\u200E Dark theme");
+    AppendMenuW(menu, MF_STRING | (glassTheme_ ? MF_CHECKED : MF_UNCHECKED),
+                kTrayGlassThemeCommand, L"\u200E Glass theme");
+    AppendMenuW(menu, MF_STRING | (englishLanguage_ ? MF_CHECKED : MF_UNCHECKED),
+                kTrayEnglishCommand, L"\u200E English");
     AppendMenuW(menu, MF_STRING | (StartupEntryEnabled() ? MF_CHECKED : MF_UNCHECKED),
                 kTrayStartupCommand, L"\u200EStart with Windows");
     AppendMenuW(menu, MF_STRING, kTrayAboutCommand, L"\u200EAbout");
@@ -753,7 +845,19 @@ void ClockApp::ShowTrayMenu() {
     }
 
     menuOpen_ = false;
-    if (command == kTrayStartupCommand) {
+    if (command == kTrayDarkThemeCommand) {
+        darkTheme_ = !darkTheme_;
+        RememberDarkTheme(darkTheme_);
+        tooltip_.SetDarkTheme(darkTheme_);
+    } else if (command == kTrayGlassThemeCommand) {
+        glassTheme_ = !glassTheme_;
+        WriteFlag(kGlassThemeValue, glassTheme_);
+        tooltip_.SetGlassTheme(glassTheme_);
+    } else if (command == kTrayEnglishCommand) {
+        englishLanguage_ = !englishLanguage_;
+        WriteFlag(kEnglishValue, englishLanguage_);
+        tooltip_.SetEnglish(englishLanguage_);
+    } else if (command == kTrayStartupCommand) {
         const bool enabled = !StartupEntryEnabled();
         SetStartupEntry(enabled);
         RememberStartAtLogon(enabled);
@@ -768,6 +872,8 @@ void ClockApp::ShowAbout() {
     if (shuttingDown_ || window_ == nullptr) {
         return;
     }
+    ShellExecuteW(nullptr, L"open", L"https://github.com/real-Phraser", nullptr, nullptr, SW_SHOWNORMAL);
+    return;
     ResetHover();
     // The About card is about to appear, so the popover must not be seen any
     // longer: it leaves the screen at once instead of fading out behind it.

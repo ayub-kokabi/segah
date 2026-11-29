@@ -21,9 +21,12 @@ constexpr ULONGLONG kPopoverHoverDelayMs = 500;
 // back on top this often while visible.
 constexpr ULONGLONG kTopMostReassertIntervalMs = 500;
 
+constexpr UINT kTrayDarkThemeCommand = 40001;
 constexpr UINT kTrayStartupCommand = 40002;
 constexpr UINT kTrayExitCommand = 40003;
 constexpr UINT kTrayAboutCommand = 40004;
+constexpr UINT kTrayGlassThemeCommand = 40005;
+constexpr UINT kTrayEnglishCommand = 40006;
 
 constexpr wchar_t kInstanceMutexName[] = L"Local\\Segah.Instance";
 

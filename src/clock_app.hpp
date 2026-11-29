@@ -92,6 +92,9 @@ private:
     bool hasShownContent_ = false;
     bool menuOpen_ = false;
     bool revealOnStart_ = false;
+    bool darkTheme_ = true;
+    bool glassTheme_ = false;
+    bool englishLanguage_ = false;
     ULONGLONG lastTrayRetryTick_ = 0;
     ULONGLONG lastTopMostTick_ = 0;
     ULONGLONG hoverSinceTick_ = 0;

@@ -12,6 +12,6 @@ constexpr wchar_t kAppExeName[] = L"segah.exe";
 constexpr wchar_t kUninstallExeName[] = L"uninstall.exe";
 constexpr wchar_t kProductName[] = L"Segah";
 constexpr wchar_t kVersion[] = L"1.0.0";
-constexpr wchar_t kPublisher[] = L"AyubSoftware";
+constexpr wchar_t kPublisher[] = L"Segah Project";
 
 }  // namespace segah::setup

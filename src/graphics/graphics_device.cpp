@@ -69,7 +69,7 @@ bool GraphicsDevice::InitText(HINSTANCE instance) {
         return false;
     }
 
-    HRSRC resource = FindResourceW(instance, MAKEINTRESOURCEW(IDR_VAZIRMATN), RT_RCDATA);
+    HRSRC resource = FindResourceW(instance, MAKEINTRESOURCEW(IDR_RUBIK), RT_RCDATA);
     if (resource == nullptr) {
         return true;
     }

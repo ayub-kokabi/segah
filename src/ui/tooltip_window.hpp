@@ -16,8 +16,8 @@ namespace segah {
 
 // A compact milky-white popover that opens with the weekday name (red on
 // holidays, with a small "امروز تعطیل است" note below it), followed by the
-// Jalali, Gregorian and Hijri dates and the day's events, and closes with an
-// About row. Every event opens in the default browser: one with its own page
+// Jalali, Gregorian and Hijri dates and the day's events, and closes with a
+// footer row. Every event opens in the default browser: one with its own page
 // goes to that page on time.ir, and one without a page is searched on Google.
 // The day number is set large and centred in the free band on the left, and
 // each event carries a bullet. Rendering is done entirely with Direct2D on a
@@ -44,6 +44,10 @@ public:
     // Puts the open card back at the top of the topmost band if another window
     // has slipped above it.
     void EnsureTopMost();
+    void SetDarkTheme(bool enabled) { darkTheme_ = enabled; Refresh(); }
+    void SetGlassTheme(bool enabled) { glassTheme_ = enabled; Refresh(); }
+    void SetEnglish(bool enabled) { english_ = enabled; Refresh(); }
+    bool IsDarkTheme() const { return darkTheme_; }
 
     // True while the popover itself is under the point, so the caller can keep
     // it open while the pointer travels from the clock to one of the links. A
@@ -51,8 +55,8 @@ public:
     // card, so a near miss does not close it.
     bool ContainsPoint(POINT point, int tolerance = 0) const;
 
-    // Invoked when the popover's About row is clicked.
-    void SetAboutHandler(std::function<void()> handler) { aboutHandler_ = std::move(handler); }
+    // Invoked when the EN/FA switch on the card is clicked.
+    void SetLanguageHandler(std::function<void()> handler) { languageHandler_ = std::move(handler); }
 
 private:
     static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
@@ -78,6 +82,9 @@ private:
     int targetY_ = 0;
     int slideDistance_ = 6;
     bool above_ = true;
+    bool darkTheme_ = true;
+    bool glassTheme_ = false;
+    bool english_ = false;
 
     int bodyLeft_ = 0;
     int bodyTop_ = 0;
@@ -100,10 +107,12 @@ private:
     std::vector<LinkHit> links_;
     int hoveredLink_ = -1;
 
-    // The clickable "درباره سه‌گاه" row at the bottom of the card.
-    RECT aboutRect_{};
-    bool hoveredAbout_ = false;
-    std::function<void()> aboutHandler_;
+    // The GitHub mark and the EN/FA switch sit on the bottom row.
+    RECT githubRect_{};
+    RECT langRect_{};
+    bool hoveredGithub_ = false;
+    bool hoveredLang_ = false;
+    std::function<void()> languageHandler_;
 
     PopoverContent lastContent_;
     RECT lastClock_{};
