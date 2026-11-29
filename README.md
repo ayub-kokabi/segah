@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="resources/segah.png" width="96" alt="segah logo"/>
+<img src="resources/segah.png" width="136" alt="segah logo"/>
 
 # سه‌گاه (Segah)
 
