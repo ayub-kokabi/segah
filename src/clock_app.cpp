@@ -243,6 +243,10 @@ bool ClockApp::Initialize() {
         return false;
     }
     tooltip_.SetAboutHandler([this] { ShowAbout(); });
+    tooltip_.SetYearDataProvider([this](int year) {
+        calendar_.RequestYear(year);
+        return calendar_.YearData(year);
+    });
     if (!about_.Create(graphics_, instance_)) {
         return false;
     }
@@ -256,6 +260,15 @@ bool ClockApp::Initialize() {
     locator_.Start();
     calendar_.Start();
     calendar_.RequestToday();
+    {
+        SYSTEMTIME localTime{};
+        GetLocalTime(&localTime);
+        const Date todayJ =
+            GregorianToJalali(localTime.wYear, localTime.wMonth, localTime.wDay);
+        if (todayJ.year > 0) {
+            calendar_.RequestYear(todayJ.year);
+        }
+    }
     AddTrayIcon();
 
     // Every click is checked at once against the cards, so a click on any other
@@ -471,6 +484,13 @@ void ClockApp::OnPoll() {
     }
 
     RefreshPopoverContent(calendar_.Snapshot());
+    const uint64_t yearRev = calendar_.YearDataRevision();
+    if (yearRev != lastYearRevision_) {
+        lastYearRevision_ = yearRev;
+        if (tooltip_.IsVisible()) {
+            tooltip_.RefreshCalendar();
+        }
+    }
 
     // While the About card is up it owns the screen: the calendar popover goes
     // away at once, without its closing animation, and stays away until the user
@@ -526,8 +546,9 @@ void ClockApp::OnPoll() {
         return PtInRect(&rect, point) != FALSE;
     };
     const bool overPopover = tooltip_.IsVisible() && tooltip_.ContainsPoint(cursor, proximity);
+    const bool keepOpen = tooltip_.IsVisible() && tooltip_.ShouldKeepOpen();
     const bool nearAbout = about_.ScreenRect(aboutRect) && nearRect(aboutRect, cursor);
-    if (!overClock && !overPopover && !nearAbout) {
+    if (!overClock && !overPopover && !nearAbout && !keepOpen) {
         clickSuppressed_ = false;
         ResetHover();
         return;

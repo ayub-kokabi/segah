@@ -15,7 +15,10 @@ namespace {
 using Microsoft::WRL::ComPtr;
 
 constexpr wchar_t kTaskbarClass[] = L"Shell_TrayWnd";
+constexpr wchar_t kSecondaryTaskbarClass[] = L"Shell_SecondaryTrayWnd";
 constexpr wchar_t kTrayNotifyClass[] = L"TrayNotifyWnd";
+constexpr wchar_t kWin10ClockClass[] = L"TrayClockWClass";
+constexpr wchar_t kWin10SecondaryClockClass[] = L"ClockButton";
 constexpr wchar_t kClockAutomationClass[] = L"SystemTray.OmniButton";
 
 bool IsPlausibleClockRect(const RECT& candidate, const RECT& taskbar) {
@@ -60,13 +63,41 @@ BOOL CALLBACK CollectTaskbarsProc(HWND window, LPARAM lParam) {
     auto* list = reinterpret_cast<std::vector<HWND>*>(lParam);
     wchar_t className[64]{};
     if (GetClassNameW(window, className, static_cast<int>(std::size(className))) > 0 &&
-        wcscmp(className, kTaskbarClass) == 0) {
+        (wcscmp(className, kTaskbarClass) == 0 ||
+         wcscmp(className, kSecondaryTaskbarClass) == 0)) {
         list->push_back(window);
     }
     return TRUE;
 }
 
+bool GetClockRectFromWin10Child(HWND taskbar, const RECT& taskbarRect, RECT& result) {
+    // On Windows 10, the primary taskbar clock is a dedicated TrayClockWClass
+    // child inside TrayNotifyWnd, and secondary monitors expose ClockButton
+    // directly under Shell_SecondaryTrayWnd.
+    HWND clockWindow = nullptr;
+    HWND notify = FindWindowExW(taskbar, nullptr, kTrayNotifyClass, nullptr);
+    if (notify != nullptr) {
+        clockWindow = FindWindowExW(notify, nullptr, kWin10ClockClass, nullptr);
+    }
+    if (clockWindow == nullptr) {
+        clockWindow = FindWindowExW(taskbar, nullptr, kWin10SecondaryClockClass, nullptr);
+    }
+    if (clockWindow == nullptr || IsWindowVisible(clockWindow) == 0) {
+        return false;
+    }
+    RECT rect{};
+    if (GetWindowRect(clockWindow, &rect) == 0 || !IsPlausibleClockRect(rect, taskbarRect)) {
+        return false;
+    }
+    result = rect;
+    return true;
+}
+
 bool GetClockRectFromNotifyWindow(HWND taskbar, const RECT& taskbarRect, RECT& result) {
+    if (GetClockRectFromWin10Child(taskbar, taskbarRect, result)) {
+        return true;
+    }
+
     HWND notify = FindWindowExW(taskbar, nullptr, kTrayNotifyClass, nullptr);
     if (notify == nullptr) {
         return false;
@@ -287,8 +318,8 @@ void TaskbarClockLocator::Run() {
                 cached->hwnd = taskbar;
             }
 
-            bool located = false;
-            if (!firstPass) {
+            bool located = GetClockRectFromWin10Child(taskbar, taskbarRect, placement.clock);
+            if (!located && !firstPass) {
                 located = locateClock(*cached, taskbarRect, placement);
             }
             if (!located && GetClockRectFromNotifyWindow(taskbar, taskbarRect, placement.clock)) {

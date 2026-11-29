@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <cstdint>
 #include <vector>
 
 #include "about_window.hpp"
@@ -95,6 +96,7 @@ private:
     ULONGLONG lastTrayRetryTick_ = 0;
     ULONGLONG lastTopMostTick_ = 0;
     ULONGLONG hoverSinceTick_ = 0;
+    uint64_t lastYearRevision_ = 0;
 };
 
 }  // namespace segah

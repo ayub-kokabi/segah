@@ -7,6 +7,7 @@
 #include <utility>
 #include <vector>
 
+#include "calendar_service.hpp"
 #include "card_motion.hpp"
 #include "composition_surface.hpp"
 #include "graphics_device.hpp"
@@ -17,12 +18,10 @@ namespace segah {
 // A compact milky-white popover that opens with the weekday name (red on
 // holidays, with a small "امروز تعطیل است" note below it), followed by the
 // Jalali, Gregorian and Hijri dates and the day's events, and closes with an
-// About row. Every event opens in the default browser: one with its own page
-// goes to that page on time.ir, and one without a page is searched on Google.
-// The day number is set large and centred in the free band on the left, and
-// each event carries a bullet. Rendering is done entirely with Direct2D on a
-// DirectComposition surface owned by the shared GraphicsDevice; the native
-// taskbar is left completely untouched.
+// About row. A small top button switches into an interactive full-month Jalali
+// date picker backed by live time.ir year data, with distinct holiday badges,
+// live mouseover 3-calendar preview (Shamsi, Miladi, Qamari), clickable days
+// showing occasions below, and a return button back to the default daily view.
 class TooltipWindow {
 public:
     TooltipWindow() = default;
@@ -41,6 +40,11 @@ public:
     // moments when another window has to take over immediately.
     void HideNow();
     bool IsVisible() const { return motion_.IsVisible(); }
+    bool IsCalendarMode() const { return calendarMode_; }
+    // True while calendar mode is active or briefly after an internal button click
+    // that resized the card, so polling does not dismiss the card mid-interaction.
+    bool ShouldKeepOpen() const;
+    void RefreshCalendar() { Refresh(); }
     // Puts the open card back at the top of the topmost band if another window
     // has slipped above it.
     void EnsureTopMost();
@@ -54,13 +58,21 @@ public:
     // Invoked when the popover's About row is clicked.
     void SetAboutHandler(std::function<void()> handler) { aboutHandler_ = std::move(handler); }
 
+    // Supplies full-year time.ir data (and triggers background fetch if needed).
+    void SetYearDataProvider(std::function<YearCalendarData(int)> provider) {
+        yearDataProvider_ = std::move(provider);
+    }
+
 private:
     static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
     LRESULT HandleMessage(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
 
     bool Render(const PopoverContent& content, const RECT& clock, const RECT& monitor, UINT dpi);
     void Refresh();
-    int HitTestLink(POINT screenPoint) const;
+    int HitTestLink(POINT clientPoint) const;
+    int HitTestDay(POINT clientPoint) const;
+    void ClearHoverStates();
+    void StepMonth(int delta);
     void HandleMouseMove(POINT screenPoint);
     void HandleClick(POINT screenPoint);
     void Animate();
@@ -89,6 +101,40 @@ private:
     float radius_ = 14.0F;
     float scale_ = 1.0F;
 
+    enum class CalendarView {
+        Days,
+        Months,
+        Years,
+    };
+
+    // Full-month / month / year date picker state.
+    bool calendarMode_ = false;
+    CalendarView calendarView_ = CalendarView::Days;
+    int viewYear_ = 0;
+    int viewMonth_ = 0;
+    int yearPageStart_ = 1400;
+    Date selectedJalali_{};
+    ULONGLONG keepOpenUntilTick_ = 0;
+
+    // Interactive buttons in client coordinates.
+    RECT toggleModeRect_{};
+    RECT todayBtnRect_{};
+    RECT prevMonthRect_{};
+    RECT nextMonthRect_{};
+    RECT navTitleRect_{};
+    bool hoveredToggleMode_ = false;
+    bool hoveredTodayBtn_ = false;
+    bool hoveredPrevMonth_ = false;
+    bool hoveredNextMonth_ = false;
+    bool hoveredNavTitle_ = false;
+
+    struct DayCellHit {
+        RECT rect{};
+        int day = 0;  // day (1..31), month (1..12), or year depending on calendarView_
+    };
+    std::vector<DayCellHit> dayCells_;
+    int hoveredDay_ = -1;
+
     // One clickable event row of the rendered card, in client coordinates.
     // url is empty when the occasion has no page of its own, in which case a
     // click searches its text on Google.
@@ -104,6 +150,7 @@ private:
     RECT aboutRect_{};
     bool hoveredAbout_ = false;
     std::function<void()> aboutHandler_;
+    std::function<YearCalendarData(int)> yearDataProvider_;
 
     PopoverContent lastContent_;
     RECT lastClock_{};

@@ -27,6 +27,17 @@ bool IsValidGregorianDate(int year, int month, int day) {
     return day <= maxDay;
 }
 
+int JalaliDayNumber(int year, int month, int day) {
+    const int jy = year - 979;
+    const int jm = month - 1;
+    const int jd = day - 1;
+    int dayNo = (365 * jy) + ((jy / 33) * 8) + (((jy % 33) + 3) / 4);
+    for (int i = 0; i < jm; ++i) {
+        dayNo += kJalaliMonthDays[static_cast<size_t>(i)];
+    }
+    return dayNo + jd;
+}
+
 }  // namespace
 
 Date GregorianToJalali(int year, int month, int day) {
@@ -68,6 +79,69 @@ Date GregorianToJalali(int year, int month, int day) {
     return {jalaliYear, jalaliMonth + 1, jalaliDayNumber + 1};
 }
 
+bool IsJalaliLeapYear(int year) {
+    if (year < 979 || year > 9377) {
+        return false;
+    }
+    return (JalaliDayNumber(year + 1, 1, 1) - JalaliDayNumber(year, 1, 1)) == 366;
+}
+
+int JalaliDaysInMonth(int year, int month) {
+    if (month < 1 || month > 12) {
+        return 0;
+    }
+    if (month == 12 && IsJalaliLeapYear(year)) {
+        return 30;
+    }
+    return kJalaliMonthDays[static_cast<size_t>(month - 1)];
+}
+
+Date JalaliToGregorian(int year, int month, int day) {
+    if (year < 979 || year > 9377 || month < 1 || month > 12 || day < 1 ||
+        day > JalaliDaysInMonth(year, month)) {
+        return {};
+    }
+
+    int gdn = JalaliDayNumber(year, month, day) + 79;
+    int gy = 1600 + (400 * (gdn / 146097));
+    gdn %= 146097;
+
+    bool leap = true;
+    if (gdn >= 36525) {
+        --gdn;
+        gy += 100 * (gdn / 36524);
+        gdn %= 36524;
+        if (gdn >= 365) {
+            ++gdn;
+        } else {
+            leap = false;
+        }
+    }
+
+    gy += 4 * (gdn / 1461);
+    gdn %= 1461;
+
+    if (gdn >= 366) {
+        leap = false;
+        --gdn;
+        gy += gdn / 365;
+        gdn %= 365;
+    }
+
+    int gm = 0;
+    while (gm < 12) {
+        const int monthDays =
+            kGregorianMonthDays[static_cast<size_t>(gm)] + ((gm == 1 && leap) ? 1 : 0);
+        if (gdn < monthDays) {
+            break;
+        }
+        gdn -= monthDays;
+        ++gm;
+    }
+
+    return {gy, gm + 1, gdn + 1};
+}
+
 Date GregorianToHijri(int year, int month, int day) {
     if (!IsValidGregorianDate(year, month, day)) {
         return {};
@@ -93,6 +167,89 @@ Date GregorianToHijri(int year, int month, int day) {
         return {};
     }
     return {static_cast<int>(hijriYear), static_cast<int>(hijriMonth), static_cast<int>(hijriDay)};
+}
+
+int GregorianDayOfWeek(const Date& date) {
+    if (date.month < 1 || date.month > 12 || date.day < 1 || date.day > 31) {
+        return -1;
+    }
+    static constexpr int kMonthOffsets[] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
+    int year = date.year;
+    if (date.month < 3) {
+        --year;
+    }
+    return (year + (year / 4) - (year / 100) + (year / 400) + kMonthOffsets[date.month - 1] +
+            date.day) %
+           7;
+}
+
+int JalaliWeekdayIndex(const Date& gregorian) {
+    const int dow = GregorianDayOfWeek(gregorian);
+    if (dow < 0) {
+        return -1;
+    }
+    // Gregorian: 0=Sun..5=Fri, 6=Sat -> Persian: 0=Sat, 1=Sun..6=Fri
+    return (dow + 1) % 7;
+}
+
+std::wstring JalaliMonthName(int month) {
+    static const wchar_t* const kNames[] = {
+        L"فروردین", L"اردیبهشت", L"خرداد", L"تیر", L"مرداد", L"شهریور",
+        L"مهر",     L"آبان",     L"آذر",   L"دی",  L"بهمن",  L"اسفند",
+    };
+    if (month < 1 || month > 12) {
+        return {};
+    }
+    return kNames[month - 1];
+}
+
+std::wstring GregorianMonthName(int month) {
+    static const wchar_t* const kNames[] = {
+        L"ژانویه", L"فوریه", L"مارس",    L"آوریل", L"مه",     L"ژوئن",
+        L"ژوئیه",  L"اوت",   L"سپتامبر", L"اکتبر", L"نوامبر", L"دسامبر",
+    };
+    if (month < 1 || month > 12) {
+        return {};
+    }
+    return kNames[month - 1];
+}
+
+std::wstring HijriMonthName(int month) {
+    static const wchar_t* const kNames[] = {
+        L"محرم",
+        L"صفر",
+        L"ربیع‌الاول",
+        L"ربیع‌الثانی",
+        L"جمادی‌الاول",
+        L"جمادی‌الثانی",
+        L"رجب",
+        L"شعبان",
+        L"رمضان",
+        L"شوال",
+        L"ذی‌القعده",
+        L"ذی‌الحجه",
+    };
+    if (month < 1 || month > 12) {
+        return {};
+    }
+    return kNames[month - 1];
+}
+
+std::wstring PersianWeekdayName(const Date& gregorian) {
+    static const wchar_t* const kNames[] = {
+        L"یک‌شنبه",
+        L"دوشنبه",
+        L"سه‌شنبه",
+        L"چهارشنبه",
+        L"پنج‌شنبه",
+        L"جمعه",
+        L"شنبه",
+    };
+    const int index = GregorianDayOfWeek(gregorian);
+    if (index < 0 || index > 6) {
+        return {};
+    }
+    return kNames[index];
 }
 
 std::wstring FormatDate(const Date& date) {

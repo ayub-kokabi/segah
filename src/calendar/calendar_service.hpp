@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -29,9 +30,34 @@ struct CalendarSnapshot {
     bool holiday = false;
 };
 
-// Scrapes https://www.time.ir/today on a worker thread for the three dates and
-// the day's events. The UI always stays responsive; when the request fails the
-// popover simply keeps the locally calculated Jalali and Gregorian dates.
+// One day's occasions and official holiday flag scraped from time.ir/event-year.
+struct DaySiteData {
+    bool holiday = false;
+    std::vector<Occasion> occasions;
+};
+
+// Full 12-month calendar data for one Jalali year scraped from time.ir/event-year.
+struct YearCalendarData {
+    bool valid = false;
+    int year = 0;
+    // Indexed by (month - 1) * 31 + (day - 1), total 372 slots.
+    std::vector<DaySiteData> days;
+
+    const DaySiteData* FindDay(int month, int day) const {
+        if (!valid || month < 1 || month > 12 || day < 1 || day > 31) {
+            return nullptr;
+        }
+        const size_t idx = static_cast<size_t>((month - 1) * 31 + (day - 1));
+        if (idx >= days.size()) {
+            return nullptr;
+        }
+        return &days[idx];
+    }
+};
+
+// Scrapes https://www.time.ir/today and https://www.time.ir/event-year on a
+// worker thread for the dates, official holidays, and events. The UI always
+// stays responsive and falls back to local data if offline.
 class CalendarService {
 public:
     CalendarService();
@@ -44,6 +70,12 @@ public:
     void Stop();
     void RequestToday();
     CalendarSnapshot Snapshot() const;
+
+    // Requests full-year occasions and holidays for the given Jalali year from
+    // time.ir/event-year (cached on disk per year).
+    void RequestYear(int jalaliYear);
+    YearCalendarData YearData(int jalaliYear) const;
+    uint64_t YearDataRevision() const;
 
     // True while a request is queued or in flight, i.e. the UI may receive a
     // snapshot change at any moment.

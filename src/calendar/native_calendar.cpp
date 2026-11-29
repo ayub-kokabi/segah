@@ -6,83 +6,8 @@
 namespace segah {
 namespace {
 
-std::wstring JalaliMonthName(int month) {
-    static const wchar_t* const kNames[] = {
-        L"فروردین", L"اردیبهشت", L"خرداد", L"تیر", L"مرداد", L"شهریور",
-        L"مهر",     L"آبان",     L"آذر",   L"دی",  L"بهمن",  L"اسفند",
-    };
-    if (month < 1 || month > 12) {
-        return {};
-    }
-    return kNames[month - 1];
-}
-
-std::wstring GregorianMonthName(int month) {
-    static const wchar_t* const kNames[] = {
-        L"ژانویه", L"فوریه", L"مارس",    L"آوریل", L"مه",     L"ژوئن",
-        L"ژوئیه",  L"اوت",   L"سپتامبر", L"اکتبر", L"نوامبر", L"دسامبر",
-    };
-    if (month < 1 || month > 12) {
-        return {};
-    }
-    return kNames[month - 1];
-}
-
-std::wstring HijriMonthName(int month) {
-    static const wchar_t* const kNames[] = {
-        L"محرم",
-        L"صفر",
-        L"ربیع‌الاول",
-        L"ربیع‌الثانی",
-        L"جمادی‌الاول",
-        L"جمادی‌الثانی",
-        L"رجب",
-        L"شعبان",
-        L"رمضان",
-        L"شوال",
-        L"ذی‌القعده",
-        L"ذی‌الحجه",
-    };
-    if (month < 1 || month > 12) {
-        return {};
-    }
-    return kNames[month - 1];
-}
-
 bool SameDate(const Date& a, const Date& b) {
     return a.year == b.year && a.month == b.month && a.day == b.day;
-}
-
-// Sakamoto's day-of-week; 0 is Sunday.
-int DayOfWeek(const Date& date) {
-    if (date.month < 1 || date.month > 12 || date.day < 1 || date.day > 31) {
-        return -1;
-    }
-    static const int kMonthOffsets[] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
-    int year = date.year;
-    if (date.month < 3) {
-        --year;
-    }
-    return (year + (year / 4) - (year / 100) + (year / 400) + kMonthOffsets[date.month - 1] +
-            date.day) %
-           7;
-}
-
-std::wstring WeekdayName(const Date& date) {
-    static const wchar_t* const kNames[] = {
-        L"یک‌شنبه",
-        L"دوشنبه",
-        L"سه‌شنبه",
-        L"چهارشنبه",
-        L"پنج‌شنبه",
-        L"جمعه",
-        L"شنبه",
-    };
-    const int index = DayOfWeek(date);
-    if (index < 0 || index > 6) {
-        return {};
-    }
-    return kNames[index];
 }
 
 Date LocalGregorian() {
@@ -104,7 +29,7 @@ PopoverContent MakeLocalPopoverContent() {
         GregorianToJalali(content.gregorian.year, content.gregorian.month, content.gregorian.day);
     content.jalaliMonthName = JalaliMonthName(content.jalali.month);
     content.gregorianMonthName = GregorianMonthName(content.gregorian.month);
-    content.weekday = WeekdayName(content.gregorian);
+    content.weekday = PersianWeekdayName(content.gregorian);
     content.hijri =
         GregorianToHijri(content.gregorian.year, content.gregorian.month, content.gregorian.day);
     content.hasHijri = content.hijri.year > 0;
@@ -134,7 +59,7 @@ PopoverContent MakePopoverContent(const CalendarSnapshot& snapshot) {
                                      ? HijriMonthName(snapshot.hijri.month)
                                      : snapshot.hijriMonthName;
     }
-    content.weekday = WeekdayName(content.gregorian);
+    content.weekday = PersianWeekdayName(content.gregorian);
     content.occasions = snapshot.occasions;
     content.holiday = snapshot.holiday;
     content.holidayKnown = true;

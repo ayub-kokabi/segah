@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cwctype>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -761,7 +762,7 @@ using WinHttpHandle = std::unique_ptr<void, HandleCloser>;
 
 // time.ir renders the whole day (date boxes and events) into the HTML, so the
 // page is fetched instead of the JSON API the app used before.
-bool HttpGetToday(std::string& body) {
+bool HttpGetPath(const wchar_t* requestPath, std::string& body) {
     WinHttpHandle const session(WinHttpOpen(
         L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
         L"Chrome/131.0.0.0 Safari/537.36",
@@ -769,14 +770,14 @@ bool HttpGetToday(std::string& body) {
     if (!session) {
         return false;
     }
-    WinHttpSetTimeouts(session.get(), 4000, 4000, 6000, 10000);
+    WinHttpSetTimeouts(session.get(), 4000, 4000, 6000, 12000);
 
     WinHttpHandle const connection(
         WinHttpConnect(session.get(), L"www.time.ir", INTERNET_DEFAULT_HTTPS_PORT, 0));
     if (!connection) {
         return false;
     }
-    WinHttpHandle const request(WinHttpOpenRequest(connection.get(), L"GET", L"/today", nullptr,
+    WinHttpHandle const request(WinHttpOpenRequest(connection.get(), L"GET", requestPath, nullptr,
                                                    WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                                                    WINHTTP_FLAG_SECURE));
     if (!request) {
@@ -825,7 +826,7 @@ bool HttpGetToday(std::string& body) {
 }
 
 bool FetchToday(const Date& requested, CalendarSnapshot& out, std::string& body) {
-    if (!HttpGetToday(body)) {
+    if (!HttpGetPath(L"/today", body)) {
         return false;
     }
     wstring html;
@@ -1352,6 +1353,467 @@ bool SameDate(const Date& a, const Date& b) {
     return a.year == b.year && a.month == b.month && a.day == b.day;
 }
 
+
+// Returns true if text contains at least one Persian/Arabic/Latin letter.
+bool HasAlphabeticLetter(std::wstring_view text) {
+    for (wchar_t ch : text) {
+        if ((ch >= 0x0621 && ch <= 0x064A) || ch == 0x067E || ch == 0x0686 || ch == 0x0698 ||
+            ch == 0x06A9 || ch == 0x06AF || ch == 0x06CC || (ch >= L'A' && ch <= L'Z') ||
+            (ch >= L'a' && ch <= L'z')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Strictly requires leading "<day 1..31> <expectedMonthName> <title>".
+// Rejects calendar grid cells (like "1 21 ٠٣") that lack the exact month name.
+bool SplitEventDayAndTitle(const wstring& rawText, const wchar_t* expectedMonthA,
+                           const wchar_t* expectedMonthB, int& dayOut, wstring& titleOut) {
+    const wstring cleaned = StripTrailingBracket(rawText);
+    if (cleaned.empty()) {
+        return false;
+    }
+    size_t pos = 0;
+    while (pos < cleaned.size() && (IsHtmlSpace(cleaned[pos]) || IsBidiMark(cleaned[pos]))) {
+        ++pos;
+    }
+    int day = 0;
+    bool hasDigit = false;
+    while (pos < cleaned.size()) {
+        int d = 0;
+        if (!DigitValue(cleaned[pos], d)) {
+            break;
+        }
+        hasDigit = true;
+        day = (day * 10) + d;
+        ++pos;
+    }
+    if (!hasDigit || day < 1 || day > 31) {
+        return false;
+    }
+    while (pos < cleaned.size() && (IsHtmlSpace(cleaned[pos]) || IsBidiMark(cleaned[pos]))) {
+        ++pos;
+    }
+
+    // Must match the exact month name for this month section.
+    bool matchedMonth = false;
+    const wchar_t* candidates[3] = {expectedMonthA, expectedMonthB, nullptr};
+    // Also accept "امرداد" without fathah when expectedMonthA is "اَمرداد".
+    if (expectedMonthA != nullptr && wcscmp(expectedMonthA, L"اَمرداد") == 0) {
+        candidates[2] = L"امرداد";
+    }
+    for (const wchar_t* token : candidates) {
+        if (token == nullptr || token[0] == L'\0') {
+            continue;
+        }
+        const size_t len = wcslen(token);
+        if (cleaned.compare(pos, len, token) == 0) {
+            pos += len;
+            matchedMonth = true;
+            break;
+        }
+    }
+    if (!matchedMonth) {
+        return false;
+    }
+
+    while (pos < cleaned.size() &&
+           (IsHtmlSpace(cleaned[pos]) || IsBidiMark(cleaned[pos]) || cleaned[pos] == L'-' ||
+            cleaned[pos] == L':')) {
+        ++pos;
+    }
+    titleOut = Trim(std::wstring_view(cleaned).substr(pos));
+    if (titleOut.empty() || !HasAlphabeticLetter(titleOut)) {
+        return false;
+    }
+    dayOut = day;
+    return true;
+}
+
+bool HasHolidayClass(std::wstring_view fragment) {
+    const wstring needle = L"holiday";
+    if (fragment.size() < needle.size()) {
+        return false;
+    }
+    for (size_t i = 0; i + needle.size() <= fragment.size(); ++i) {
+        bool match = true;
+        for (size_t j = 0; j < needle.size(); ++j) {
+            if (towlower(fragment[i + j]) != needle[j]) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ContainsMultipleDayHeaders(std::wstring_view text, const wchar_t* monthA,
+                                const wchar_t* monthB) {
+    auto countToken = [&](const wchar_t* tok) -> int {
+        if (tok == nullptr || tok[0] == L'\0') {
+            return 0;
+        }
+        const size_t tokLen = wcslen(tok);
+        int hits = 0;
+        size_t pos = 0;
+        while (pos < text.size()) {
+            const size_t found = text.find(tok, pos);
+            if (found == std::wstring_view::npos) {
+                break;
+            }
+            size_t back = found;
+            while (back > 0 && (IsHtmlSpace(text[back - 1]) || IsBidiMark(text[back - 1]))) {
+                --back;
+            }
+            int dummy = 0;
+            if (back > 0 && DigitValue(text[back - 1], dummy)) {
+                ++hits;
+                if (hits >= 2) {
+                    return hits;
+                }
+            }
+            pos = found + tokLen;
+        }
+        return hits;
+    };
+    return countToken(monthA) >= 2 || (monthB != nullptr && countToken(monthB) >= 2);
+}
+
+bool ParseEventYearPage(const wstring& html, int year, YearCalendarData& out) {
+    YearCalendarData data;
+    data.year = year;
+    data.days.resize(12 * 31);
+
+    static const wchar_t* const kMonthHeadings[12][2] = {
+        {L"مناسبت\u200Cهای ماه فروردین", L"مناسبت های ماه فروردین"},
+        {L"مناسبت\u200Cهای ماه اردیبهشت", L"مناسبت های ماه اردیبهشت"},
+        {L"مناسبت\u200Cهای ماه خرداد", L"مناسبت های ماه خرداد"},
+        {L"مناسبت\u200Cهای ماه تیر", L"مناسبت های ماه تیر"},
+        {L"مناسبت\u200Cهای ماه اَمرداد", L"مناسبت\u200Cهای ماه مرداد"},
+        {L"مناسبت\u200Cهای ماه شهریور", L"مناسبت های ماه شهریور"},
+        {L"مناسبت\u200Cهای ماه مهر", L"مناسبت های ماه مهر"},
+        {L"مناسبت\u200Cهای ماه آبان", L"مناسبت های ماه آبان"},
+        {L"مناسبت\u200Cهای ماه آذر", L"مناسبت های ماه آذر"},
+        {L"مناسبت\u200Cهای ماه دی", L"مناسبت های ماه دی"},
+        {L"مناسبت\u200Cهای ماه بهمن", L"مناسبت های ماه بهمن"},
+        {L"مناسبت\u200Cهای ماه اسفند", L"مناسبت های ماه اسفند"},
+    };
+    static const wchar_t* const kMonthNames[12][2] = {
+        {L"فروردین", nullptr},
+        {L"اردیبهشت", nullptr},
+        {L"خرداد", nullptr},
+        {L"تیر", nullptr},
+        {L"اَمرداد", L"مرداد"},
+        {L"شهریور", nullptr},
+        {L"مهر", nullptr},
+        {L"آبان", nullptr},
+        {L"آذر", nullptr},
+        {L"دی", nullptr},
+        {L"بهمن", nullptr},
+        {L"اسفند", nullptr},
+    };
+
+    size_t monthPositions[12]{};
+    for (int m = 0; m < 12; ++m) {
+        size_t pos = html.find(kMonthHeadings[m][0]);
+        if (pos == wstring::npos) {
+            pos = html.find(kMonthHeadings[m][1]);
+        }
+        monthPositions[m] = pos;
+    }
+
+    int totalParsed = 0;
+    for (int m = 0; m < 12; ++m) {
+        if (monthPositions[m] == wstring::npos) {
+            continue;
+        }
+        const size_t sectionStart = monthPositions[m];
+        size_t sectionEnd = html.size();
+        for (int nextM = m + 1; nextM < 12; ++nextM) {
+            if (monthPositions[nextM] != wstring::npos && monthPositions[nextM] > sectionStart) {
+                sectionEnd = monthPositions[nextM];
+                break;
+            }
+        }
+
+        const size_t headingClose = html.find(L'>', sectionStart);
+        if (headingClose == wstring::npos || headingClose >= sectionEnd) {
+            continue;
+        }
+
+        // Narrow scan strictly to the immediate sibling list container (<ul> or <div>)
+        // after the "مناسبت‌های ماه <X>" heading, so the next month's calendar grid
+        // is never scanned.
+        size_t scanStart = headingClose + 1;
+        size_t scanEnd = sectionEnd;
+        ElementRange listBox;
+        if (NextSiblingElement(html, scanStart, L"ul", sectionEnd, listBox) ||
+            NextSiblingElement(html, scanStart, L"div", sectionEnd, listBox)) {
+            scanStart = listBox.contentStart;
+            scanEnd = listBox.contentEnd;
+        }
+
+        size_t cursor = scanStart;
+        while (cursor < scanEnd) {
+            const size_t lt = html.find(L'<', cursor);
+            if (lt == wstring::npos || lt >= scanEnd) {
+                break;
+            }
+            TagInfo tag;
+            if (!ReadTagAt(html, lt, tag)) {
+                cursor = lt + 1;
+                continue;
+            }
+            if (tag.closing || tag.selfClosing || IsVoidTag(tag.name)) {
+                cursor = tag.tagEnd + 1;
+                continue;
+            }
+            if (tag.name != L"li" && tag.name != L"div" && tag.name != L"a") {
+                cursor = tag.tagEnd + 1;
+                continue;
+            }
+            size_t elEnd = 0;
+            if (!FindElementEnd(html, tag, elEnd) || elEnd > scanEnd) {
+                cursor = tag.tagEnd + 1;
+                continue;
+            }
+
+            const std::wstring_view rawItem(html.data() + lt, elEnd - lt);
+            const size_t closeTagLen = tag.name.size() + 3;
+            const std::wstring_view inner(
+                html.data() + tag.tagEnd + 1,
+                elEnd > tag.tagEnd + 1 + closeTagLen ? (elEnd - closeTagLen) - (tag.tagEnd + 1) : 0);
+            const wstring plain = TextOf(inner);
+
+            // Skip wrapper containers that enclose multiple events; step inside them.
+            if (plain.size() > 260 ||
+                ContainsMultipleDayHeaders(plain, kMonthNames[m][0], kMonthNames[m][1])) {
+                cursor = tag.tagEnd + 1;
+                continue;
+            }
+
+            int day = 0;
+            wstring title;
+            if (SplitEventDayAndTitle(plain, kMonthNames[m][0], kMonthNames[m][1], day, title)) {
+                Occasion occ;
+                occ.text = std::move(title);
+                occ.holiday = HasHolidayClass(rawItem);
+                const size_t hrefPos = rawItem.find(L"href=\"");
+                if (hrefPos != std::wstring_view::npos) {
+                    occ.url = HrefOf(wstring(
+                        rawItem.substr(hrefPos, std::min<size_t>(256, rawItem.size() - hrefPos))));
+                }
+                DaySiteData& slot = data.days[static_cast<size_t>(m * 31 + (day - 1))];
+                bool duplicate = false;
+                for (const Occasion& existing : slot.occasions) {
+                    if (existing.text == occ.text) {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if (!duplicate) {
+                    if (occ.holiday) {
+                        slot.holiday = true;
+                    }
+                    slot.occasions.push_back(std::move(occ));
+                    ++totalParsed;
+                }
+                cursor = elEnd;
+            } else {
+                cursor = tag.tagEnd + 1;
+            }
+        }
+    }
+
+    if (totalParsed < 10) {
+        return false;
+    }
+    for (DaySiteData& slot : data.days) {
+        std::stable_partition(slot.occasions.begin(), slot.occasions.end(),
+                              [](const Occasion& occ) { return occ.holiday; });
+    }
+    data.valid = true;
+    out = std::move(data);
+    return true;
+}
+
+bool FetchEventYear(int year, int currentJalaliYear, YearCalendarData& out) {
+    std::string body;
+    wstring reqPath = L"/event-year";
+    if (year != currentJalaliYear) {
+        reqPath += L"?year=" + std::to_wstring(year);
+    }
+    if (!HttpGetPath(reqPath.c_str(), body)) {
+        return false;
+    }
+    wstring html;
+    if (!Utf8ToWide(body, html)) {
+        return false;
+    }
+    return ParseEventYearPage(html, year, out);
+}
+
+wstring YearCacheFilePath(int year) {
+    wchar_t buffer[MAX_PATH]{};
+    const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", buffer, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH) {
+        return {};
+    }
+    wstring path(buffer, length);
+    path += L"\\Segah";
+    CreateDirectoryW(path.c_str(), nullptr);
+    path += L"\\year_" + std::to_wstring(year) + L".json";
+    return path;
+}
+
+bool ReadYearCacheFile(int year, std::string& body) {
+    const wstring path = YearCacheFilePath(year);
+    if (path.empty()) {
+        return false;
+    }
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    LARGE_INTEGER size{};
+    if (GetFileSizeEx(file, &size) == 0 || size.QuadPart <= 0 ||
+        size.QuadPart > 2LL * 1024 * 1024) {
+        CloseHandle(file);
+        return false;
+    }
+    body.resize(static_cast<size_t>(size.QuadPart));
+    DWORD read = 0;
+    const BOOL ok = ReadFile(file, body.data(), static_cast<DWORD>(body.size()), &read, nullptr);
+    CloseHandle(file);
+    if (ok == 0 || read != body.size()) {
+        body.clear();
+        return false;
+    }
+    return true;
+}
+
+void WriteYearCacheFile(int year, const std::string& body) {
+    const wstring path = YearCacheFilePath(year);
+    if (path.empty()) {
+        return;
+    }
+    const wstring tempPath = path + L".tmp";
+    HANDLE file = CreateFileW(tempPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    DWORD written = 0;
+    const BOOL ok = WriteFile(file, body.data(), static_cast<DWORD>(body.size()), &written, nullptr);
+    CloseHandle(file);
+    if (ok == 0 || written != body.size()) {
+        DeleteFileW(tempPath.c_str());
+        return;
+    }
+    MoveFileExW(tempPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+
+std::string EncodeYearJson(const YearCalendarData& data) {
+    std::string json;
+    json.reserve(32768);
+    json += "{\"version\":3,\"year\":";
+    json += std::to_string(data.year);
+    json += ",\"entries\":[";
+    bool first = true;
+    for (int m = 1; m <= 12; ++m) {
+        for (int d = 1; d <= 31; ++d) {
+            const DaySiteData* slot = data.FindDay(m, d);
+            if (slot == nullptr || (!slot->holiday && slot->occasions.empty())) {
+                continue;
+            }
+            if (!first) {
+                json += ',';
+            }
+            first = false;
+            json += "{\"m\":";
+            json += std::to_string(m);
+            json += ",\"d\":";
+            json += std::to_string(d);
+            json += ",\"h\":";
+            json += slot->holiday ? "true" : "false";
+            json += ",\"o\":[";
+            for (size_t i = 0; i < slot->occasions.size(); ++i) {
+                if (i > 0) {
+                    json += ',';
+                }
+                json += "{\"t\":";
+                AppendJsonString(json, slot->occasions[i].text);
+                json += ",\"u\":";
+                AppendJsonString(json, slot->occasions[i].url);
+                json += ",\"h\":";
+                json += slot->occasions[i].holiday ? "true" : "false";
+                json += '}';
+            }
+            json += "]}";
+        }
+    }
+    json += "]}";
+    return json;
+}
+
+bool DecodeYearJson(const JsonValue& root, int expectedYear, YearCalendarData& out) {
+    if (root.kind != JsonValue::Kind::Object) {
+        return false;
+    }
+    const JsonValue* verVal = root.Find(L"version");
+    const JsonValue* yearVal = root.Find(L"year");
+    const JsonValue* entries = root.Find(L"entries");
+    if (verVal == nullptr || yearVal == nullptr || entries == nullptr ||
+        verVal->kind != JsonValue::Kind::Number || static_cast<int>(verVal->number) != 3 ||
+        yearVal->kind != JsonValue::Kind::Number || entries->kind != JsonValue::Kind::Array) {
+        return false;
+    }
+    const int y = static_cast<int>(yearVal->number);
+    if (y != expectedYear) {
+        return false;
+    }
+    YearCalendarData data;
+    data.year = y;
+    data.days.resize(12 * 31);
+    for (const JsonValue& item : entries->array) {
+        const JsonValue* mVal = item.Find(L"m");
+        const JsonValue* dVal = item.Find(L"d");
+        const JsonValue* hVal = item.Find(L"h");
+        const JsonValue* oVal = item.Find(L"o");
+        if (mVal == nullptr || dVal == nullptr || hVal == nullptr || oVal == nullptr ||
+            mVal->kind != JsonValue::Kind::Number || dVal->kind != JsonValue::Kind::Number ||
+            hVal->kind != JsonValue::Kind::Boolean || oVal->kind != JsonValue::Kind::Array) {
+            continue;
+        }
+        const int m = static_cast<int>(mVal->number);
+        const int d = static_cast<int>(dVal->number);
+        if (m < 1 || m > 12 || d < 1 || d > 31) {
+            continue;
+        }
+        DaySiteData& slot = data.days[static_cast<size_t>((m - 1) * 31 + (d - 1))];
+        slot.holiday = hVal->boolean;
+        for (const JsonValue& ev : oVal->array) {
+            const JsonValue* tVal = ev.Find(L"t");
+            const JsonValue* uVal = ev.Find(L"u");
+            const JsonValue* ehVal = ev.Find(L"h");
+            if (tVal == nullptr || uVal == nullptr || ehVal == nullptr ||
+                tVal->kind != JsonValue::Kind::String || uVal->kind != JsonValue::Kind::String ||
+                ehVal->kind != JsonValue::Kind::Boolean) {
+                continue;
+            }
+            slot.occasions.push_back(Occasion{tVal->string, uVal->string, ehVal->boolean});
+        }
+    }
+    data.valid = true;
+    out = std::move(data);
+    return true;
+}
+
 }  // namespace
 
 struct CalendarService::Impl {
@@ -1366,6 +1828,11 @@ struct CalendarService::Impl {
     Date pendingDate{};
     ULONGLONG lastAttempt = 0;
     CalendarSnapshot snapshot;
+    std::map<int, YearCalendarData> years;
+    std::map<int, ULONGLONG> yearLastAttempt;
+    int pendingYear = 0;
+    int busyYear = 0;
+    uint64_t yearRevision = 0;
 
     // Restores the cached data when it belongs to today, so a restart on the
     // same day neither downloads nor parses the page again.
@@ -1378,52 +1845,101 @@ struct CalendarService::Impl {
             return;
         }
         std::string body;
-        if (!ReadCacheFile(body)) {
-            return;
+        if (ReadCacheFile(body)) {
+            JsonValue root;
+            CalendarSnapshot result;
+            if (JsonReader(body).Read(root) && DecodeSnapshotJson(root, result) &&
+                SameDate(result.gregorian, gregorian) && SameDate(result.jalali, today)) {
+                snapshot = std::move(result);
+            }
         }
-        JsonValue root;
-        CalendarSnapshot result;
-        if (!JsonReader(body).Read(root) || !DecodeSnapshotJson(root, result)) {
-            return;
+        // Also restore cached current year if present on disk.
+        std::string yearBody;
+        if (ReadYearCacheFile(today.year, yearBody)) {
+            JsonValue yearRoot;
+            YearCalendarData yearData;
+            if (JsonReader(yearBody).Read(yearRoot) &&
+                DecodeYearJson(yearRoot, today.year, yearData)) {
+                years[today.year] = std::move(yearData);
+                ++yearRevision;
+            }
         }
-        if (!SameDate(result.gregorian, gregorian) || !SameDate(result.jalali, today)) {
-            return;
-        }
-        snapshot = std::move(result);
     }
 
     void Run() {
         for (;;) {
             Date date{};
+            bool doToday = false;
+            int targetYear = 0;
             {
                 std::unique_lock<std::mutex> lock(mutex);
-                condition.wait(lock, [this] { return stop || pending; });
+                condition.wait(lock, [this] { return stop || pending || pendingYear != 0; });
                 if (stop) {
                     return;
                 }
-                date = pendingDate;
-                pending = false;
-                busy = true;
-                lastAttempt = GetTickCount64();
+                if (pending) {
+                    date = pendingDate;
+                    pending = false;
+                    busy = true;
+                    doToday = true;
+                    lastAttempt = GetTickCount64();
+                } else if (pendingYear != 0) {
+                    targetYear = pendingYear;
+                    pendingYear = 0;
+                    busyYear = targetYear;
+                    yearLastAttempt[targetYear] = GetTickCount64();
+                }
             }
 
-            CalendarSnapshot result;
-            std::string body;
-            const bool success = FetchToday(date, result, body);
-            if (success) {
-                WriteCachedSnapshot(result);
-            }
+            if (doToday) {
+                CalendarSnapshot result;
+                std::string body;
+                const bool success = FetchToday(date, result, body);
+                if (success) {
+                    WriteCachedSnapshot(result);
+                }
 
-            std::lock_guard<std::mutex> const lock(mutex);
-            busy = false;
-            if (stop) {
-                return;
-            }
-            if (success) {
-                snapshot = std::move(result);
-                failures = 0;
-            } else {
-                ++failures;
+                std::lock_guard<std::mutex> const lock(mutex);
+                busy = false;
+                if (stop) {
+                    return;
+                }
+                if (success) {
+                    snapshot = std::move(result);
+                    failures = 0;
+                } else {
+                    ++failures;
+                }
+            } else if (targetYear != 0) {
+                SYSTEMTIME localTime{};
+                GetLocalTime(&localTime);
+                const Date todayJ =
+                    GregorianToJalali(localTime.wYear, localTime.wMonth, localTime.wDay);
+
+                YearCalendarData yearData;
+                bool loaded = false;
+                std::string cachedBody;
+                if (ReadYearCacheFile(targetYear, cachedBody)) {
+                    JsonValue root;
+                    if (JsonReader(cachedBody).Read(root) &&
+                        DecodeYearJson(root, targetYear, yearData)) {
+                        loaded = true;
+                    }
+                }
+                if (!loaded && FetchEventYear(targetYear, todayJ.year, yearData)) {
+                    WriteYearCacheFile(targetYear, EncodeYearJson(yearData));
+                    loaded = true;
+                }
+
+                std::lock_guard<std::mutex> const lock(mutex);
+                busyYear = 0;
+                if (stop) {
+                    return;
+                }
+                if (loaded) {
+                    years[targetYear] = std::move(yearData);
+                    ++yearRevision;
+                }
             }
         }
     }
@@ -1504,6 +2020,44 @@ void CalendarService::RequestToday() {
 CalendarSnapshot CalendarService::Snapshot() const {
     std::lock_guard<std::mutex> const lock(impl_->mutex);
     return impl_->snapshot;
+}
+
+void CalendarService::RequestYear(int jalaliYear) {
+    if (jalaliYear < 1300 || jalaliYear > 1500) {
+        return;
+    }
+    std::lock_guard<std::mutex> const lock(impl_->mutex);
+    if (!impl_->started || impl_->stop) {
+        return;
+    }
+    const auto it = impl_->years.find(jalaliYear);
+    if (it != impl_->years.end() && it->second.valid) {
+        return;
+    }
+    if (impl_->pendingYear == jalaliYear || impl_->busyYear == jalaliYear) {
+        return;
+    }
+    const ULONGLONG now = GetTickCount64();
+    const auto lastIt = impl_->yearLastAttempt.find(jalaliYear);
+    if (lastIt != impl_->yearLastAttempt.end() && now - lastIt->second < 30ULL * 1000) {
+        return;
+    }
+    impl_->pendingYear = jalaliYear;
+    impl_->condition.notify_one();
+}
+
+YearCalendarData CalendarService::YearData(int jalaliYear) const {
+    std::lock_guard<std::mutex> const lock(impl_->mutex);
+    const auto it = impl_->years.find(jalaliYear);
+    if (it != impl_->years.end()) {
+        return it->second;
+    }
+    return {};
+}
+
+uint64_t CalendarService::YearDataRevision() const {
+    std::lock_guard<std::mutex> const lock(impl_->mutex);
+    return impl_->yearRevision;
 }
 
 bool CalendarService::IsPending() const {
