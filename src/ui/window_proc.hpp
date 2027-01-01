@@ -4,9 +4,6 @@
 
 namespace segah {
 
-// Shared GWLP_USERDATA window-procedure dispatch: stores the owning object on
-// WM_NCCREATE and forwards every other message to its HandleMessage. Each
-// window class keeps a one-line static WindowProc that calls this.
 template <typename T>
 LRESULT WindowProcDispatch(HWND window, UINT message, WPARAM wParam, LPARAM lParam,
                            LRESULT (T::*handle)(HWND, UINT, WPARAM, LPARAM)) {
@@ -22,4 +19,4 @@ LRESULT WindowProcDispatch(HWND window, UINT message, WPARAM wParam, LPARAM lPar
     return DefWindowProcW(window, message, wParam, lParam);
 }
 
-}  // namespace segah
+}

@@ -16,13 +16,15 @@ bool GraphicsDevice::Initialize(HINSTANCE instance) {
 }
 
 void GraphicsDevice::Shutdown() {
+    formats_.clear();
+    deviceLost_ = false;
     fontCollection_.Reset();
+    if (dwriteFactory_ != nullptr && fontLoader_ != nullptr) {
+        dwriteFactory_->UnregisterFontFileLoader(fontLoader_.Get());
+    }
+    fontLoader_.Reset();
     dwriteFactory_.Reset();
     familyName_.clear();
-    if (!tempFontPath_.empty()) {
-        DeleteFileW(tempFontPath_.c_str());
-        tempFontPath_.clear();
-    }
     compDevice_.Reset();
     d2dDevice_.Reset();
     d2dFactory_.Reset();
@@ -69,68 +71,41 @@ bool GraphicsDevice::InitText(HINSTANCE instance) {
         return false;
     }
 
-    HRSRC resource = FindResourceW(instance, MAKEINTRESOURCEW(IDR_VAZIRMATN), RT_RCDATA);
-    if (resource == nullptr) {
-        return true;
-    }
-    HGLOBAL loaded = LoadResource(instance, resource);
-    if (loaded == nullptr) {
-        return true;
-    }
-    const void* data = LockResource(loaded);
-    const DWORD size = SizeofResource(instance, resource);
-    if (data == nullptr || size == 0) {
-        return true;
-    }
+    // Fonts are served straight from the exe's resources: nothing is written to
+    // disk, so there is no temp file to clean up (even after a crash).
+    constexpr int kEmbeddedFonts[] = {
+        IDR_ESTEDAD_LIGHT, IDR_ESTEDAD_REGULAR, IDR_ESTEDAD_MEDIUM,
+    };
 
-    // DirectWrite reads font files from disk, so the embedded resource is
-    // unpacked to a temporary file once per process and deleted on shutdown.
-    wchar_t tempDirectory[MAX_PATH]{};
-    const DWORD directoryLength = GetTempPathW(MAX_PATH, tempDirectory);
-    if (directoryLength == 0 || directoryLength >= MAX_PATH) {
-        return true;
-    }
-    wchar_t tempFile[MAX_PATH]{};
-    if (GetTempFileNameW(tempDirectory, L"seg", 0, tempFile) == 0) {
-        return true;
-    }
-    HANDLE file = CreateFileW(tempFile, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                              FILE_ATTRIBUTE_TEMPORARY, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        DeleteFileW(tempFile);
-        return true;
-    }
-    DWORD written = 0;
-    const BOOL writeOk = WriteFile(file, data, size, &written, nullptr);
-    CloseHandle(file);
-    if ((writeOk == 0) || written != size) {
-        DeleteFileW(tempFile);
-        return true;
-    }
-    tempFontPath_ = tempFile;
-
-    Microsoft::WRL::ComPtr<IDWriteFontFile> fontFile;
-    if (FAILED(dwriteFactory_->CreateFontFileReference(tempFontPath_.c_str(), nullptr,
-                                                       fontFile.ReleaseAndGetAddressOf()))) {
-        return true;
-    }
     Microsoft::WRL::ComPtr<IDWriteFontSetBuilder> setBuilderBase;
-    if (FAILED(dwriteFactory_->CreateFontSetBuilder(setBuilderBase.ReleaseAndGetAddressOf()))) {
-        return true;
-    }
     Microsoft::WRL::ComPtr<IDWriteFontSetBuilder1> setBuilder;
-    if (FAILED(setBuilderBase.As(&setBuilder))) {
+    if (FAILED(dwriteFactory_->CreateInMemoryFontFileLoader(
+            fontLoader_.ReleaseAndGetAddressOf())) ||
+        FAILED(dwriteFactory_->RegisterFontFileLoader(fontLoader_.Get())) ||
+        FAILED(dwriteFactory_->CreateFontSetBuilder(setBuilderBase.ReleaseAndGetAddressOf())) ||
+        FAILED(setBuilderBase.As(&setBuilder))) {
         return true;
     }
-    if (FAILED(setBuilder->AddFontFile(fontFile.Get()))) {
-        Microsoft::WRL::ComPtr<IDWriteFontFaceReference> faceReference;
-        if (FAILED(dwriteFactory_->CreateFontFaceReference(
-                fontFile.Get(), 0, DWRITE_FONT_SIMULATIONS_NONE,
-                faceReference.ReleaseAndGetAddressOf())) ||
-            FAILED(setBuilder->AddFontFaceReference(faceReference.Get()))) {
-            return true;
+
+    int embeddedCount = 0;
+    for (const int resourceId : kEmbeddedFonts) {
+        HRSRC const resource = FindResourceW(instance, MAKEINTRESOURCEW(resourceId), RT_RCDATA);
+        HGLOBAL const loaded = resource != nullptr ? LoadResource(instance, resource) : nullptr;
+        const void* const data = loaded != nullptr ? LockResource(loaded) : nullptr;
+        const DWORD size = resource != nullptr ? SizeofResource(instance, resource) : 0;
+        Microsoft::WRL::ComPtr<IDWriteFontFile> fontFile;
+        if (data == nullptr || size == 0 ||
+            FAILED(fontLoader_->CreateInMemoryFontFileReference(
+                dwriteFactory_.Get(), data, size, nullptr, fontFile.ReleaseAndGetAddressOf())) ||
+            FAILED(setBuilder->AddFontFile(fontFile.Get()))) {
+            continue;
         }
+        ++embeddedCount;
     }
+    if (embeddedCount == 0) {
+        return true;
+    }
+
     Microsoft::WRL::ComPtr<IDWriteFontSet> fontSet;
     if (FAILED(setBuilder->CreateFontSet(fontSet.ReleaseAndGetAddressOf()))) {
         return true;
@@ -138,8 +113,6 @@ bool GraphicsDevice::InitText(HINSTANCE instance) {
     dwriteFactory_->CreateFontCollectionFromFontSet(fontSet.Get(),
                                                     fontCollection_.ReleaseAndGetAddressOf());
 
-    // Take the family name from the embedded file instead of assuming one, so
-    // another Vazirmatn cut ("Vazirmatn UI", ...) keeps working when swapped in.
     Microsoft::WRL::ComPtr<IDWriteFontFamily> family;
     Microsoft::WRL::ComPtr<IDWriteLocalizedStrings> familyNames;
     if (fontCollection_ != nullptr &&
@@ -157,21 +130,40 @@ bool GraphicsDevice::InitText(HINSTANCE instance) {
 
 Microsoft::WRL::ComPtr<IDWriteTextFormat> GraphicsDevice::CreateTextFormat(
     float size, DWRITE_TEXT_ALIGNMENT alignment, DWRITE_READING_DIRECTION direction,
-    DWRITE_WORD_WRAPPING wrapping, DWRITE_PARAGRAPH_ALIGNMENT paragraph) {
+    DWRITE_WORD_WRAPPING wrapping, DWRITE_PARAGRAPH_ALIGNMENT paragraph,
+    DWRITE_FONT_WEIGHT weight) {
+    const TextFormatKey key{size, static_cast<int>(alignment), static_cast<int>(direction),
+                            static_cast<int>(wrapping), static_cast<int>(paragraph),
+                            static_cast<int>(weight)};
+    const auto found = formats_.find(key);
+    if (found != formats_.end()) {
+        return found->second;
+    }
+    auto format = BuildTextFormat(size, alignment, direction, wrapping, paragraph, weight);
+    if (format != nullptr) {
+        formats_.emplace(key, format);
+    }
+    return format;
+}
+
+Microsoft::WRL::ComPtr<IDWriteTextFormat> GraphicsDevice::BuildTextFormat(
+    float size, DWRITE_TEXT_ALIGNMENT alignment, DWRITE_READING_DIRECTION direction,
+    DWRITE_WORD_WRAPPING wrapping, DWRITE_PARAGRAPH_ALIGNMENT paragraph,
+    DWRITE_FONT_WEIGHT weight) const {
     Microsoft::WRL::ComPtr<IDWriteTextFormat> format;
     if (dwriteFactory_ == nullptr) {
         return format;
     }
     HRESULT result = E_FAIL;
     if (fontCollection_ != nullptr) {
-        const wchar_t* familyName = familyName_.empty() ? L"Vazirmatn" : familyName_.c_str();
+        const wchar_t* familyName = familyName_.empty() ? L"Estedad" : familyName_.c_str();
         result = dwriteFactory_->CreateTextFormat(
-            familyName, fontCollection_.Get(), DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+            familyName, fontCollection_.Get(), weight, DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL, size, L"fa-IR", format.ReleaseAndGetAddressOf());
     }
     if (FAILED(result)) {
         result = dwriteFactory_->CreateTextFormat(
-            L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+            L"Segoe UI", nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL, size, L"fa-IR", format.ReleaseAndGetAddressOf());
     }
     if (FAILED(result) || format == nullptr) {
@@ -184,4 +176,4 @@ Microsoft::WRL::ComPtr<IDWriteTextFormat> GraphicsDevice::CreateTextFormat(
     return format;
 }
 
-}  // namespace segah
+}

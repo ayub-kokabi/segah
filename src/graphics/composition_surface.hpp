@@ -11,10 +11,6 @@
 
 namespace segah {
 
-// One window's piece of the shared GPU device: its own Direct2D device
-// context, composition swap chain, visual and effect group. Windows bind it
-// to their HWND once and then only resize the surface and draw through the
-// context.
 class CompositionSurface {
 public:
     CompositionSurface() = default;
@@ -26,20 +22,15 @@ public:
     bool Initialize(GraphicsDevice& device);
     void Shutdown();
 
-    // Creates the DirectComposition target on hwnd, roots it at this
-    // surface's visual and commits. Call once per window.
     bool BindWindow(HWND window);
     void UnbindWindow();
 
-    // Resizes the swap chain and render target bitmap when the card changes
-    // size. Cheap no-op when the size is unchanged.
     bool EnsureSurface(int width, int height);
 
     ID2D1DeviceContext* Context() const { return context_.Get(); }
     IDCompositionVisual* Visual() const { return visual_.Get(); }
     IDCompositionEffectGroup* Effects() const { return effectGroup_.Get(); }
 
-    // Presents the rendered frame and commits the composition tree.
     bool Present();
 
 private:
@@ -54,4 +45,4 @@ private:
     int surfaceHeight_ = 0;
 };
 
-}  // namespace segah
+}

@@ -1,21 +1,44 @@
 #include <windows.h>
 
-/* Keep the version numbers in sync with set_version() in xmake.lua. */
-#define IDI_APP_ICON 101
-#define IDR_VAZIRMATN 200
+#include "../src/resource_ids.hpp"
 
 #ifndef RT_MANIFEST
 #define RT_MANIFEST 24
 #endif
 
-/* Paths are relative to the project root, where xmake invokes rc.exe. */
-IDI_APP_ICON ICON "resources/app.ico"
-IDR_VAZIRMATN RCDATA "resources/vazirmatn-ui-regular.ttf"
+IDI_APP_ICON_LIGHT ICON "resources/app-light.ico"
+IDI_APP_ICON_DARK ICON "resources/app-dark.ico"
+IDR_ESTEDAD_LIGHT RCDATA "resources/fonts/estedad-light.ttf"
+IDR_ESTEDAD_REGULAR RCDATA "resources/fonts/estedad-regular.ttf"
+IDR_ESTEDAD_MEDIUM RCDATA "resources/fonts/estedad-medium.ttf"
+IDR_ICON_COPY RCDATA "resources/icons/copy.svg"
+IDR_ICON_CHECK RCDATA "resources/icons/check.svg"
+IDR_ICON_HEART RCDATA "resources/icons/heart.svg"
+IDR_ICON_SETTINGS RCDATA "resources/icons/settings.svg"
+IDR_ICON_INFO RCDATA "resources/icons/info-circle.svg"
+IDR_ICON_BACK RCDATA "resources/icons/arrow-right.svg"
+IDR_ICON_CHEVRON_DOWN RCDATA "resources/icons/chevron-down.svg"
+IDR_ICON_SUN RCDATA "resources/icons/sun.svg"
+IDR_ICON_MOON RCDATA "resources/icons/moon.svg"
+IDR_ICON_SUNRISE RCDATA "resources/icons/sunrise.svg"
+IDR_ICON_WINDOWS RCDATA "resources/icons/windows.svg"
+IDR_ICON_POWER RCDATA "resources/icons/power.svg"
+IDR_ICON_STAR RCDATA "resources/icons/star.svg"
+IDR_ICON_DAWN RCDATA "resources/icons/dawn.svg"
+IDR_ICON_SUNSET RCDATA "resources/icons/sunset.svg"
+IDR_ICON_MIDNIGHT RCDATA "resources/icons/midnight.svg"
+IDR_ICON_CALENDAR RCDATA "resources/icons/calendar.svg"
+IDR_ICON_PIN RCDATA "resources/icons/pin.svg"
+IDR_ICON_MORE RCDATA "resources/icons/dots.svg"
+IDR_ICON_APP_DARK RCDATA "resources/icons/app-dark.svg"
+IDR_ICON_APP_LIGHT RCDATA "resources/icons/app-light.svg"
+IDR_ICON_BLU RCDATA "resources/icons/blu.svg"
+IDR_ICON_GITHUB RCDATA "resources/icons/github.svg"
 1 RT_MANIFEST "resources/app.manifest"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION    1,0,0,0
- PRODUCTVERSION 1,0,0,0
+ FILEVERSION    2,0,0,0
+ PRODUCTVERSION 2,0,0,0
  FILEFLAGSMASK  0x3fL
  FILEFLAGS      0x0L
  FILEOS         0x40004L
@@ -27,13 +50,13 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName",      "AyubSoftware"
-            VALUE "FileDescription",  "Windows 11 date popover and holiday accent"
-            VALUE "FileVersion",      "1.0.0.0"
+            VALUE "FileDescription",  "Windows date popover and holiday accent"
+            VALUE "FileVersion",      "2.0.0.0"
             VALUE "InternalName",     "segah"
             VALUE "LegalCopyright",   "Copyright (C) 2026 AyubSoftware"
             VALUE "OriginalFilename", "segah.exe"
             VALUE "ProductName",      "Segah"
-            VALUE "ProductVersion",   "1.0.0.0"
+            VALUE "ProductVersion",   "2.0.0.0"
         END
     END
     BLOCK "VarFileInfo"

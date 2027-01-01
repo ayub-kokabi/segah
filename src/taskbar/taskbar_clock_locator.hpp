@@ -19,10 +19,6 @@ struct ClockPlacement {
     bool taskbarVisible = true;
 };
 
-// Polls every Explorer taskbar's UI Automation tree for its clock button, so
-// the popover works on each monitor, not only the primary one. The locator
-// runs on its own thread because UI Automation calls can briefly block while
-// Explorer is busy.
 class TaskbarClockLocator {
 public:
     TaskbarClockLocator();
@@ -33,8 +29,7 @@ public:
 
     void Start();
     void Stop();
-    // One placement per taskbar found, in no particular order. Empty when no
-    // taskbar is available.
+
     std::vector<ClockPlacement> Placements() const;
 
 private:
@@ -50,4 +45,4 @@ private:
     std::atomic<bool> started_{false};
 };
 
-}  // namespace segah
+}

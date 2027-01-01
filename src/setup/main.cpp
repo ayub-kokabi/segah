@@ -3,17 +3,18 @@
 #include <objbase.h>
 #include <shlobj.h>
 
+#include <atomic>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "install.hpp"
+#include "log.hpp"
 #include "setup_resources.hpp"
 #include "splash.hpp"
 
 namespace {
 
-// The splash should stay on screen long enough for the fade-in and the bar
-// animation to read even when the payload copy finishes instantly.
 constexpr ULONGLONG kMinimumVisibleMs = 1400;
 
 bool LaunchedFromCommandLine(const wchar_t* flag) {
@@ -24,8 +25,6 @@ bool LaunchedFromCommandLine(const wchar_t* flag) {
     return std::wstring(commandLine).find(flag) != std::wstring::npos;
 }
 
-// The copied uninstaller is named uninstall.exe; running it directly (no
-// /uninstall flag) must still trigger the uninstall path.
 bool IsUninstallImage() {
     wchar_t path[MAX_PATH * 2]{};
     const DWORD length = GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
@@ -50,16 +49,60 @@ std::wstring InstallDir() {
 }
 
 void LaunchApp(const std::wstring& exePath) {
-    // --after-install makes the app reveal its popover once so the user sees
-    // it actually started; manual launches never pass this flag.
+
     ShellExecuteW(nullptr, L"open", exePath.c_str(), L"--after-install", nullptr,
                   SW_SHOWNOACTIVATE);
 }
 
-}  // namespace
+bool RelaunchUninstallerFromTemp() {
+    wchar_t self[MAX_PATH * 2]{};
+    const DWORD selfLength = GetModuleFileNameW(nullptr, self, static_cast<DWORD>(std::size(self)));
+    wchar_t temp[MAX_PATH * 2]{};
+    const DWORD tempLength = GetTempPathW(static_cast<DWORD>(std::size(temp)), temp);
+    if (selfLength == 0 || selfLength >= std::size(self) || tempLength == 0 ||
+        tempLength >= std::size(temp)) {
+        return false;
+    }
+    const std::wstring target = std::wstring(temp, tempLength) + L"segah-setup-uninstall.exe";
+    if (!CopyFileW(self, target.c_str(), FALSE)) {
+        return false;
+    }
+    std::wstring command = L"\"" + target + L"\" /uninstall";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(target.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, temp,
+                        &startup, &process)) {
+        return false;
+    }
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return true;
+}
+
+}
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+    segah::log::InstallCrashHandlers();
     const bool uninstall = LaunchedFromCommandLine(L"/uninstall") || IsUninstallImage();
+    const bool quiet = LaunchedFromCommandLine(L"/quiet");
+
+    if (uninstall && IsUninstallImage() && RelaunchUninstallerFromTemp()) {
+        return 0;
+    }
+
+    if (quiet && !uninstall) {
+        const bool ok = segah::setup::Install(instance, [](float) {});
+        if (ok) {
+            const std::wstring dir = InstallDir();
+            if (!dir.empty()) {
+                LaunchApp(dir + L"\\" + segah::setup::kAppExeName);
+            }
+        } else {
+            segah::log::NotifyError(L"نصب سه‌گاه با خطا متوقف شد.");
+        }
+        return 0;
+    }
 
     SplashWindow splash;
     if (!splash.Create(instance)) {
@@ -69,14 +112,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         return uninstall ? 0 : 1;
     }
 
+    std::atomic<bool> installOk{uninstall};
     const ULONGLONG started = GetTickCount64();
-    std::thread worker([&splash, instance, uninstall, started]() {
+    std::thread worker([&splash, instance, uninstall, started, &installOk]() {
         if (uninstall) {
             segah::setup::Uninstall(
                 [&splash](float progress) { splash.SetTargetProgress(progress); });
         } else {
-            segah::setup::Install(
+            installOk = segah::setup::Install(
                 instance, [&splash](float progress) { splash.SetTargetProgress(progress); });
+            if (!installOk) {
+                segah::log::NotifyError(L"نصب سه‌گاه با خطا متوقف شد.");
+            }
         }
         const ULONGLONG elapsed = GetTickCount64() - started;
         if (elapsed < kMinimumVisibleMs) {
@@ -93,7 +140,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     }
     splash.Destroy();
 
-    if (!uninstall) {
+    if (!uninstall && installOk) {
         const std::wstring dir = InstallDir();
         if (!dir.empty()) {
             LaunchApp(dir + L"\\" + segah::setup::kAppExeName);

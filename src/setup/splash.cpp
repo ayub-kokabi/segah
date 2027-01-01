@@ -9,6 +9,7 @@
 #include <cstring>
 #include <cwchar>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "setup_resources.hpp"
@@ -24,7 +25,6 @@ constexpr UINT kTimerIntervalMs = 15;
 constexpr float kFadeInSeconds = 0.24F;
 constexpr float kFadeOutSeconds = 0.20F;
 
-// Card metrics in DIPs, multiplied by the monitor scale.
 constexpr float kCardWidthDip = 370.0F;
 constexpr float kCardHeightDip = 176.0F;
 constexpr float kCardRadiusDip = 18.0F;
@@ -33,8 +33,7 @@ constexpr float kIconSizeDip = 68.0F;
 constexpr float kIconTextGapDip = 16.0F;
 constexpr float kTitleFontDip = 28.0F;
 constexpr float kSubtitleFontDip = 12.5F;
-// Line spacing uses tight GDI text extents, so this is close to a real
-// visual gap; internal font leading still adds a pixel or two.
+
 constexpr float kTitleSubtitleGapDip = 3.0F;
 constexpr float kBarHeightDip = 5.0F;
 constexpr float kBarBottomMarginDip = 22.0F;
@@ -44,7 +43,15 @@ constexpr wchar_t kTitleText[] = L"سه‌گاه";
 constexpr wchar_t kSubtitleText[] =
     L"تاریخ خورشیدی، قمری، میلادی به همراه مناسبت‌ها و "
     L"تعطیلات";
-constexpr wchar_t kVersionText[] = L"نسخه ۱.۰.۰";
+
+std::wstring VersionText() {
+    static const wchar_t kDigits[] = L"۰۱۲۳۴۵۶۷۸۹";
+    std::wstring result = L"نسخه ";
+    for (wchar_t ch : segah::setup::kVersion) {
+        result.push_back(ch >= L'0' && ch <= L'9' ? kDigits[ch - L'0'] : ch);
+    }
+    return result;
+}
 
 struct ColorRGB {
     uint8_t r;
@@ -69,7 +76,7 @@ void MakeRoundRect(Gdiplus::GraphicsPath& path, float x, float y, float w, float
 
 SplashWindow* g_instance = nullptr;
 
-}  // namespace
+}
 
 SplashWindow::~SplashWindow() {
     Destroy();
@@ -100,7 +107,6 @@ bool SplashWindow::Create(HINSTANCE instance) {
         return false;
     }
 
-    // Create at 1x1 first so the real DPI is known before sizing the card.
     hwnd_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                             kSplashClassName, L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, instance,
                             nullptr);
@@ -114,7 +120,6 @@ bool SplashWindow::Create(HINSTANCE instance) {
     pixelWidth_ = static_cast<int>(std::lround(kCardWidthDip * scale_));
     pixelHeight_ = static_cast<int>(std::lround(kCardHeightDip * scale_));
 
-    // Center on the monitor that holds the cursor.
     POINT cursor{};
     GetCursorPos(&cursor);
     HMONITOR monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
@@ -169,8 +174,7 @@ void SplashWindow::Finish() {
 }
 
 void SplashWindow::InitializeResources() {
-    // 32bpp top-down DIB section; GDI+ treats it as premultiplied ARGB, which
-    // is exactly what UpdateLayeredWindow expects.
+
     memdc_ = CreateCompatibleDC(nullptr);
     BITMAPINFO bitmapInfo{};
     bitmapInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -184,8 +188,6 @@ void SplashWindow::InitializeResources() {
         oldBitmap_ = static_cast<HBITMAP>(SelectObject(memdc_, dib_));
     }
 
-    // The splash icon is a high-quality PNG embedded as RCDATA; GDI+ decodes
-    // it from an in-memory stream so its alpha channel survives.
     const HRSRC iconResource =
         FindResourceW(instance_, MAKEINTRESOURCEW(segah::setup::kSplashIconResourceId), RT_RCDATA);
     if (iconResource != nullptr) {
@@ -235,7 +237,7 @@ void SplashWindow::InitializeResources() {
     }
     const bool hasCustomFont = familyName[0] != L'\0';
     if (!hasCustomFont) {
-        // Fall back to a system family if the embedded font is unavailable.
+
         wcscpy_s(familyName, L"Tahoma");
     }
     titleFont_ = new Gdiplus::Font(familyName, kTitleFontDip * scale_, Gdiplus::FontStyleRegular,
@@ -244,9 +246,6 @@ void SplashWindow::InitializeResources() {
         new Gdiplus::Font(familyName, kSubtitleFontDip * scale_, Gdiplus::FontStyleRegular,
                           Gdiplus::UnitPixel, hasCustomFont ? fontCollection_ : nullptr);
 
-    // GDI fonts used only for tight text-extent measurement; GDI+'s
-    // MeasureString includes line leading that a negative gap cannot fully
-    // cancel, which is why the subtitle used to hover above the title.
     const auto makeHfont = [&](float dipSize) -> HFONT {
         return CreateFontW(-static_cast<int>(std::lround(dipSize * scale_)), 0, 0, 0, FW_NORMAL,
                            FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
@@ -264,7 +263,7 @@ void SplashWindow::ShutdownResources() {
     titleFont_ = nullptr;
     subtitleFont_ = nullptr;
     fontCollection_ = nullptr;
-    fontData_ = nullptr;  // Owned by the module resource; never freed.
+    fontData_ = nullptr;
     if (titleHfont_ != nullptr) {
         DeleteObject(titleHfont_);
         titleHfont_ = nullptr;
@@ -293,8 +292,6 @@ void SplashWindow::Paint() {
     const float a = alpha_ / 255.0F;
     const float s = scale_;
 
-    // Start from a fully transparent frame, then composite normally so
-    // antialiased edges keep correct per-pixel alpha for the layered window.
     std::memset(dibBits_, 0,
                 static_cast<size_t>(pixelWidth_) * static_cast<size_t>(pixelHeight_) * 4);
 
@@ -311,7 +308,6 @@ void SplashWindow::Paint() {
     Gdiplus::GraphicsPath cardPath;
     MakeRoundRect(cardPath, 0.0F, 0.0F, cardW, cardH, radius);
 
-    // Card background: the same warm gradient the app's cards use.
     Gdiplus::LinearGradientBrush cardBrush(
         Gdiplus::PointF(0.0F, 0.0F), Gdiplus::PointF(0.0F, cardH), WithAlpha({255, 253, 248}, a),
         WithAlpha({246, 240, 229}, a));
@@ -320,14 +316,12 @@ void SplashWindow::Paint() {
     Gdiplus::Pen borderPen(WithAlpha({221, 211, 196}, a), 1.0F * s);
     graphics.DrawPath(&borderPen, &cardPath);
 
-    // Progress bar geometry.
     const float barH = kBarHeightDip * s;
     const float barLeft = pad;
     const float barRight = cardW - pad;
     const float barTop = cardH - (kBarBottomMarginDip * s) - barH;
     const float barW = barRight - barLeft;
 
-    // Measure the text block so it can be centered above the bar.
     const float iconSize = kIconSizeDip * s;
     const float iconGap = kIconTextGapDip * s;
     const float textRight = cardW - pad - iconSize - iconGap;
@@ -339,6 +333,8 @@ void SplashWindow::Paint() {
     textFormat.SetAlignment(Gdiplus::StringAlignmentNear);
     textFormat.SetLineAlignment(Gdiplus::StringAlignmentNear);
 
+    static const std::wstring versionText = VersionText();
+    const wchar_t* const versionTextC = versionText.c_str();
     Gdiplus::RectF measureRect(textLeft, 0.0F, textWidth, 8192.0F);
     Gdiplus::RectF titleBounds{};
     Gdiplus::RectF subtitleBounds{};
@@ -346,16 +342,13 @@ void SplashWindow::Paint() {
     graphics.MeasureString(kTitleText, -1, titleFont_, measureRect, &textFormat, &titleBounds);
     graphics.MeasureString(kSubtitleText, -1, subtitleFont_, measureRect, &textFormat,
                            &subtitleBounds);
-    graphics.MeasureString(kVersionText, -1, subtitleFont_, measureRect, &textFormat,
+    graphics.MeasureString(versionTextC, -1, subtitleFont_, measureRect, &textFormat,
                            &versionBounds);
 
     const float titleH = titleBounds.Height;
     const float subtitleH = subtitleBounds.Height;
     const float versionH = versionBounds.Height;
 
-    // Tight GDI extents drive the line spacing; the roomier GDI+ heights are
-    // still used for the draw rectangles so nothing gets clipped. DT_CALCRECT
-    // is required because the subtitle wraps to multiple lines at this width.
     const auto tightHeight = [&](const wchar_t* text, HFONT font) -> float {
         if (font == nullptr || memdc_ == nullptr) {
             return 0.0F;
@@ -372,7 +365,8 @@ void SplashWindow::Paint() {
     const float titleStep = stepOrFallback(tightHeight(kTitleText, titleHfont_), titleH);
     const float subtitleStep =
         stepOrFallback(tightHeight(kSubtitleText, subtitleHfont_), subtitleH);
-    const float versionStep = stepOrFallback(tightHeight(kVersionText, subtitleHfont_), versionH);
+    const float versionStep =
+        stepOrFallback(tightHeight(versionTextC, subtitleHfont_), versionH);
 
     const float gap = kTitleSubtitleGapDip * s;
     const float blockH = titleStep + gap + subtitleStep + gap + versionStep;
@@ -384,7 +378,6 @@ void SplashWindow::Paint() {
     const float subtitleTop = blockTop + titleStep + gap;
     const float versionTop = subtitleTop + subtitleStep + gap;
 
-    // Icon on the right, centered against the whole content area.
     if (splashIcon_ != nullptr && splashIcon_->GetLastStatus() == Gdiplus::Ok) {
         const float iconTop =
             contentTop + std::max(0.0F, (contentBottom - contentTop - iconSize) / 2.0F);
@@ -401,12 +394,10 @@ void SplashWindow::Paint() {
     graphics.DrawString(kSubtitleText, -1, subtitleFont_,
                         Gdiplus::RectF(textLeft, subtitleTop, textWidth, subtitleH + (4.0F * s)),
                         &textFormat, &mutedBrush);
-    graphics.DrawString(kVersionText, -1, subtitleFont_,
+    graphics.DrawString(versionTextC, -1, subtitleFont_,
                         Gdiplus::RectF(textLeft, versionTop, textWidth, versionH + (4.0F * s)),
                         &textFormat, &mutedBrush);
 
-    // Progress bar: rounded track plus an accent fill that follows the
-    // smoothed display value.
     Gdiplus::GraphicsPath trackPath;
     MakeRoundRect(trackPath, barLeft, barTop, barW, barH, barH / 2.0F);
     Gdiplus::SolidBrush trackBrush(WithAlpha({233, 225, 212}, a));
@@ -414,7 +405,7 @@ void SplashWindow::Paint() {
 
     const float fillW = barW * std::clamp(displayProgress_, 0.0F, 1.0F);
     if (fillW > 0.5F * s) {
-        // RTL fill: the bar grows from the right edge toward the left.
+
         const float fillWidth = std::max(barH, fillW);
         const float fillLeft = barRight - fillWidth;
         Gdiplus::GraphicsPath fillPath;
@@ -438,7 +429,7 @@ void SplashWindow::UpdateWindowImage() {
     blend.BlendOp = AC_SRC_OVER;
     blend.SourceConstantAlpha = 255;
     blend.AlphaFormat = AC_SRC_ALPHA;
-    // pptDst = nullptr keeps the position set by SetWindowPos.
+
     UpdateLayeredWindow(hwnd_, screenDc, nullptr, &size, memdc_, &source, 0, &blend, ULW_ALPHA);
     ReleaseDC(nullptr, screenDc);
 }
@@ -484,8 +475,6 @@ LRESULT SplashWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPAR
                     }
                 }
 
-                // Ease the visible bar toward the real target so quick steps
-                // still read as a smooth animation.
                 const float lerp = std::min(1.0F, dt * 9.0F);
                 displayProgress_ += (targetProgress_ - displayProgress_) * lerp;
                 UpdateWindowImage();

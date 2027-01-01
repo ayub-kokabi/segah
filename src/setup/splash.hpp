@@ -6,11 +6,8 @@ namespace Gdiplus {
 class Bitmap;
 class Font;
 class PrivateFontCollection;
-}  // namespace Gdiplus
+}
 
-// Borderless, per-pixel-alpha splash card for the installer. It fades in,
-// follows a 0..1 progress target posted from the worker thread, then fades
-// out and destroys itself.
 class SplashWindow {
 public:
     SplashWindow() = default;
@@ -22,9 +19,8 @@ public:
     bool Create(HINSTANCE instance);
     void Destroy();
 
-    // Thread-safe: posts the new target to the UI thread.
     void SetTargetProgress(float progress);
-    // Thread-safe: begins the fade-out and destroys the window afterwards.
+
     void Finish();
 
 private:

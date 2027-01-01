@@ -5,18 +5,21 @@
 #include <vector>
 
 #include "about_window.hpp"
+#include "app_settings.hpp"
 #include "calendar_service.hpp"
 #include "graphics_device.hpp"
 #include "native_calendar.hpp"
+#include "popover_controller.hpp"
+#include "settings_window.hpp"
 #include "taskbar_clock_locator.hpp"
-#include "tooltip_window.hpp"
 #include "tray_icon.hpp"
+#include "tray_menu.hpp"
+#include "tooltip_window.hpp"
+#include "ui_theme.hpp"
+#include "updater.hpp"
 
 namespace segah {
 
-// Keeps the native taskbar clock untouched. It watches the cursor and opens a
-// compact milky-white popover above the clock with the weekday name, the
-// Jalali, Gregorian and Hijri dates and the occasions of the day.
 class ClockApp {
 public:
     explicit ClockApp(HINSTANCE instance);
@@ -28,24 +31,37 @@ public:
     bool Initialize();
     int Run();
 
-    // Set by the installer-launched first run (--after-install): the popover
-    // reveals itself once so the user sees the app started, then behaves
-    // normally. Cleared by an outside click or by hovering the clock.
-    void SetRevealOnStart() { revealOnStart_ = true; }
-
 private:
     static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK MouseHookProc(int code, WPARAM wParam, LPARAM lParam);
     LRESULT HandleMessage(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
 
     bool CreateMessageWindow();
+    bool CreateGraphicsWindows();
+    void ApplyThemeToWindows();
+    void RecoverGraphics();
+    void UpdateHooks();
+    void UpdatePollTimer();
     void Shutdown();
     void OnPoll();
     void OnTrayEvent(LPARAM lParam);
+    void ShowPopoverFromTrayIcon();
     void ShowTrayMenu();
     void ShowAbout();
+    void ShowSettings();
+    void CardPlacement(RECT& anchor, RECT& monitor, UINT& dpi);
     void AddTrayIcon();
+    HICON TaskbarIcon() const;
+    bool TrayIconSyncBlocked() const;
+    void SyncTrayIcon();
     void ResetHover();
+    void BeginReturnGrace();
+    void ApplySettingsChange();
+    void ResolveAndApplyTheme();
+    void PrimePrayerTimes();
+    void UpdatePrayerState();
+    PrayerAnnouncement ComputePrayerRow() const;
+    void TriggerPrayerAnnouncement();
     void DismissForOutsideClick(POINT screenPoint);
     static void SuppressNativeClockTooltip(const ClockPlacement& placement);
     void RefreshPopoverContent(const CalendarSnapshot& snapshot);
@@ -54,17 +70,19 @@ private:
     static bool CursorOverClock(const ClockPlacement& placement, POINT cursor);
     static bool TaskbarIsUnderClock(const ClockPlacement& placement);
 
-    // The low-level mouse hook sees the click before the window underneath it,
-    // which is what lets an outside click close the cards at once. The hook
-    // procedure has no context of its own, so the owner is kept here.
     static ClockApp* mouseHookOwner_;
     HHOOK mouseHook_ = nullptr;
 
     HINSTANCE instance_ = nullptr;
     HWND window_ = nullptr;
-    HICON icon_ = nullptr;
+    HICON iconLight_ = nullptr;
+    HICON iconDark_ = nullptr;
+    HICON trayIcon_ = nullptr;
+    HICON pendingIcon_ = nullptr;
+    ULONGLONG pendingIconSince_ = 0;
     UINT taskbarCreatedMessage_ = 0;
     UINT_PTR pollTimerId_ = 0;
+    bool pollActive_ = false;
 
     GraphicsDevice graphics_;
     TrayIcon tray_;
@@ -72,14 +90,17 @@ private:
     CalendarService calendar_;
     TooltipWindow tooltip_;
     AboutWindow about_;
+    SettingsWindow settingsWindow_;
+    TrayMenu trayMenu_;
+    Updater updater_;
+    PopoverController controller_;
 
-    // Every taskbar the locator currently sees; placement_ is the one the
-    // cursor is on (or the last one it was on), which the popover anchors to.
+    SettingsStore settingsStore_;
+    AppSettings settings_{};
+
     std::vector<ClockPlacement> placements_;
     ClockPlacement placement_;
 
-    // The popover content only changes when the API snapshot or the local day
-    // changes, so it is rebuilt on demand instead of on every poll tick.
     PopoverContent popoverContent_;
     PopoverContent shownContent_;
     CalendarSnapshot contentSnapshot_{};
@@ -87,14 +108,22 @@ private:
     bool contentDayValid_ = false;
 
     bool shuttingDown_ = false;
-    bool hovering_ = false;
-    bool clickSuppressed_ = false;
     bool hasShownContent_ = false;
-    bool menuOpen_ = false;
-    bool revealOnStart_ = false;
+    bool aboutReturnToPopover_ = false;
+
+    ThemeId themeId_ = ThemeId::Light;
+    ULONGLONG lastThemeTick_ = 0;
+    bool citiesPushed_ = false;
+    unsigned int settingsVersion_ = 0;
+    unsigned int contentSettingsVersion_ = 0;
+
+    std::uint8_t prayerFired_[6]{};
+    std::wstring prayerDayKey_;
+    bool updateAnnounced_ = false;
     ULONGLONG lastTrayRetryTick_ = 0;
+    ULONGLONG lastIconCheckTick_ = 0;
     ULONGLONG lastTopMostTick_ = 0;
     ULONGLONG hoverSinceTick_ = 0;
 };
 
-}  // namespace segah
+}

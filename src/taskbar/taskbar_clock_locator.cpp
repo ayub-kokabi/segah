@@ -54,13 +54,33 @@ UINT DpiForWindowSafe(HWND window) {
     return dpi == 0 ? 96 : dpi;
 }
 
-// Every top-level Shell_TrayWnd is one monitor's taskbar; secondary monitors
-// run their own copy of the same class.
+bool IsWindows10() {
+    static const bool result = [] {
+        using Fn = LONG(WINAPI*)(OSVERSIONINFOW*);
+        const auto get = reinterpret_cast<Fn>(
+            GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion"));
+        OSVERSIONINFOW info{};
+        info.dwOSVersionInfoSize = sizeof(info);
+        return get != nullptr && get(&info) == 0 && info.dwBuildNumber < 22000;
+    }();
+    return result;
+}
+
+bool GetClockRectWin10(HWND taskbar, const RECT& taskbarRect, RECT& result) {
+    HWND notify = FindWindowExW(taskbar, nullptr, L"TrayNotifyWnd", nullptr);
+    HWND clock = notify != nullptr
+                     ? FindWindowExW(notify, nullptr, L"TrayClockWClass", nullptr)
+                     : FindWindowExW(taskbar, nullptr, L"ClockButton", nullptr);
+    return clock != nullptr && IsWindowVisible(clock) && GetWindowRect(clock, &result) &&
+           IsPlausibleClockRect(result, taskbarRect);
+}
+
 BOOL CALLBACK CollectTaskbarsProc(HWND window, LPARAM lParam) {
     auto* list = reinterpret_cast<std::vector<HWND>*>(lParam);
     wchar_t className[64]{};
     if (GetClassNameW(window, className, static_cast<int>(std::size(className))) > 0 &&
-        wcscmp(className, kTaskbarClass) == 0) {
+        (wcscmp(className, kTaskbarClass) == 0 ||
+         (IsWindows10() && wcscmp(className, L"Shell_SecondaryTrayWnd") == 0))) {
         list->push_back(window);
     }
     return TRUE;
@@ -97,14 +117,12 @@ bool GetClockRectFromNotifyWindow(HWND taskbar, const RECT& taskbarRect, RECT& r
     return IsPlausibleClockRect(result, taskbarRect);
 }
 
-}  // namespace
+}
 
 struct TaskbarClockLocator::Impl {
     ComPtr<IUIAutomation> automation;
     ComPtr<IUIAutomationCondition> clockCondition;
 
-    // The UI Automation handles are cached per taskbar so the hot loop does not
-    // re-query Explorer every few hundred milliseconds.
     struct CachedTaskbar {
         HWND hwnd = nullptr;
         ComPtr<IUIAutomationElement> root;
@@ -182,7 +200,6 @@ void TaskbarClockLocator::Run() {
         placements_ = std::move(value);
     };
 
-    // Finds (or revalidates) the clock element inside one taskbar's UIA tree.
     auto const locateClock = [&](Impl::CachedTaskbar& cached, const RECT& taskbarRect,
                                  ClockPlacement& placement) {
         if (!comInitialized || !ensureAutomation()) {
@@ -249,10 +266,6 @@ void TaskbarClockLocator::Run() {
         return true;
     };
 
-    // The first pass skips UI Automation on purpose: the initial UIA query into
-    // Explorer can take seconds, and until publish() runs the app has no clock
-    // placement at all, so the first hover after launch would do nothing. The
-    // geometric fallback below is instant and gets refined by UIA next pass.
     bool firstPass = true;
     while (!stop_.load()) {
         std::vector<ClockPlacement> found;
@@ -288,7 +301,10 @@ void TaskbarClockLocator::Run() {
             }
 
             bool located = false;
-            if (!firstPass) {
+            if (IsWindows10()) {
+                located = GetClockRectWin10(taskbar, taskbarRect, placement.clock);
+            }
+            if (!located && !firstPass) {
                 located = locateClock(*cached, taskbarRect, placement);
             }
             if (!located && GetClockRectFromNotifyWindow(taskbar, taskbarRect, placement.clock)) {
@@ -305,7 +321,6 @@ void TaskbarClockLocator::Run() {
             found.push_back(std::move(placement));
         }
 
-        // Drop cache entries for taskbars that no longer exist.
         impl_->taskbars.erase(
             std::remove_if(impl_->taskbars.begin(), impl_->taskbars.end(),
                            [&taskbarWindows](const Impl::CachedTaskbar& entry) {
@@ -334,4 +349,4 @@ void TaskbarClockLocator::Run() {
     }
 }
 
-}  // namespace segah
+}

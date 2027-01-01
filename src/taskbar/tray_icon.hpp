@@ -17,6 +17,7 @@ public:
     TrayIcon& operator=(const TrayIcon&) = delete;
 
     bool Add(HWND owner, HICON icon, const std::wstring& tooltip);
+    bool SetIcon(HICON icon);
     void Remove();
     bool IsAdded() const { return added_; }
 
@@ -25,4 +26,4 @@ private:
     bool added_ = false;
 };
 
-}  // namespace segah
+}

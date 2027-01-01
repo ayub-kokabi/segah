@@ -24,8 +24,7 @@ bool TrayIcon::Add(HWND owner, HICON icon, const std::wstring& tooltip) {
     data_.cbSize = sizeof(data_);
     data_.hWnd = owner;
     data_.uID = 1;
-    // NIF_SHOWTIP keeps the standard tooltip alive under NOTIFYICON_VERSION_4,
-    // which otherwise suppresses it in favour of an app-drawn one.
+
     data_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     data_.uCallbackMessage = kTrayCallbackMessage;
     data_.hIcon = icon;
@@ -41,6 +40,14 @@ bool TrayIcon::Add(HWND owner, HICON icon, const std::wstring& tooltip) {
     return true;
 }
 
+bool TrayIcon::SetIcon(HICON icon) {
+    if (!added_ || icon == nullptr) {
+        return false;
+    }
+    data_.hIcon = icon;
+    return Shell_NotifyIconW(NIM_MODIFY, &data_) != 0;
+}
+
 void TrayIcon::Remove() {
     if (!added_) {
         return;
@@ -49,4 +56,4 @@ void TrayIcon::Remove() {
     added_ = false;
 }
 
-}  // namespace segah
+}

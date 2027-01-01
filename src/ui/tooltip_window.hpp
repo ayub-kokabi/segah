@@ -7,23 +7,14 @@
 #include <utility>
 #include <vector>
 
-#include "card_motion.hpp"
-#include "composition_surface.hpp"
-#include "graphics_device.hpp"
+#include "card_window.hpp"
+#include "month_panel.hpp"
 #include "native_calendar.hpp"
+#include "updater.hpp"
 
 namespace segah {
 
-// A compact milky-white popover that opens with the weekday name (red on
-// holidays, with a small "امروز تعطیل است" note below it), followed by the
-// Jalali, Gregorian and Hijri dates and the day's events, and closes with an
-// About row. Every event opens in the default browser: one with its own page
-// goes to that page on time.ir, and one without a page is searched on Google.
-// The day number is set large and centred in the free band on the left, and
-// each event carries a bullet. Rendering is done entirely with Direct2D on a
-// DirectComposition surface owned by the shared GraphicsDevice; the native
-// taskbar is left completely untouched.
-class TooltipWindow {
+class TooltipWindow : public CardWindow {
 public:
     TooltipWindow() = default;
     ~TooltipWindow();
@@ -37,22 +28,67 @@ public:
     bool Show(const PopoverContent& content, const RECT& clock, const RECT& monitor, UINT dpi);
     bool Update(const PopoverContent& content, const RECT& clock, const RECT& monitor, UINT dpi);
     void Hide();
-    // Takes the card off the screen at once, with no closing animation, for the
-    // moments when another window has to take over immediately.
+
     void HideNow();
     bool IsVisible() const { return motion_.IsVisible(); }
-    // Puts the open card back at the top of the topmost band if another window
-    // has slipped above it.
-    void EnsureTopMost();
 
-    // True while the popover itself is under the point, so the caller can keep
-    // it open while the pointer travels from the clock to one of the links. A
-    // positive tolerance also accepts points up to that many pixels outside the
-    // card, so a near miss does not close it.
     bool ContainsPoint(POINT point, int tolerance = 0) const;
+    bool ContainsHoverPoint(POINT point, int tolerance = 0) const;
+    bool SearchFocused() const { return expanded_ && month_.Focused(); }
 
-    // Invoked when the popover's About row is clicked.
-    void SetAboutHandler(std::function<void()> handler) { aboutHandler_ = std::move(handler); }
+    void SetPalette(const UiPalette& palette) {
+        palette_ = palette;
+        if (motion_.IsVisible()) {
+            Refresh();
+        }
+    }
+
+    void NotifyPrayerAlert() {
+        blinkStart_ = GetTickCount64();
+        blinkOn_ = true;
+        StartEffectTimer();
+    }
+
+    void NotifyUpdateAlert() {
+        updateAlert_ = true;
+        blinkStart_ = GetTickCount64();
+        blinkOn_ = true;
+        StartEffectTimer();
+        if (motion_.IsVisible()) {
+            Refresh();
+        }
+    }
+
+    void SetMenuHandler(std::function<void(int)> handler) { menuHandler_ = std::move(handler); }
+
+    bool MenuOpen() const { return menuOpen_; }
+
+    void HideMenu() {
+        if (menuOpen_) {
+            menuOpen_ = false;
+            Refresh();
+        }
+    }
+
+    bool PinWanted() const { return pinned_; }
+    void ClearPin() { pinned_ = false; }
+
+    bool UpdateContent(const PopoverContent& content) {
+        return Update(content, lastClock_, lastMonitor_, lastDpi_);
+    }
+
+    bool IsExpanded() const {
+        return (expanded_ || prayerExpanded_) && motion_.IsVisible();
+    }
+    void SetUpdateHandler(std::function<void()> handler) { updateHandler_ = std::move(handler); }
+    void SetUpdate(const UpdateStatus& update) {
+        if (update.state == update_.state && update.version == update_.version &&
+            update.progress == update_.progress) {
+            return;
+        }
+        update_ = update;
+        Refresh();
+    }
 
 private:
     static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
@@ -60,19 +96,16 @@ private:
 
     bool Render(const PopoverContent& content, const RECT& clock, const RECT& monitor, UINT dpi);
     void Refresh();
-    int HitTestLink(POINT screenPoint) const;
+    void StepHover();
     void HandleMouseMove(POINT screenPoint);
     void HandleClick(POINT screenPoint);
+    int ClickTargetAt(POINT point) const;
     void Animate();
+    void EffectTick();
     void StartAnimationTimer();
     void StopAnimationTimer();
-
-    HWND window_ = nullptr;
-    GraphicsDevice* device_ = nullptr;
-    HINSTANCE instance_ = nullptr;
-    bool classRegistered_ = false;
-    CompositionSurface surface_;
-    CardMotion motion_;
+    void StartEffectTimer();
+    void StopEffectTimer();
 
     int targetX_ = 0;
     int targetY_ = 0;
@@ -89,26 +122,72 @@ private:
     float radius_ = 14.0F;
     float scale_ = 1.0F;
 
-    // One clickable event row of the rendered card, in client coordinates.
-    // url is empty when the occasion has no page of its own, in which case a
-    // click searches its text on Google.
-    struct LinkHit {
+    struct DateSegmentHit {
         RECT rect{};
-        std::wstring url;
-        std::wstring text;
+        std::wstring tip;
     };
-    std::vector<LinkHit> links_;
-    int hoveredLink_ = -1;
+    std::vector<DateSegmentHit> dateSegments_;
+    int hoveredDate_ = -1;
 
-    // The clickable "درباره سه‌گاه" row at the bottom of the card.
-    RECT aboutRect_{};
-    bool hoveredAbout_ = false;
-    std::function<void()> aboutHandler_;
+    float dateAnim_[3]{};
+    static constexpr UINT_PTR kAnimationTimerId = 1;
+    static constexpr UINT_PTR kHoverTimerId = 3;
+
+    ULONGLONG blinkStart_ = 0;
+    bool blinkOn_ = false;
+    static constexpr ULONGLONG kBlinkDurationMs = 5000;
+    static constexpr UINT_PTR kEffectTimerId = 2;
 
     PopoverContent lastContent_;
     RECT lastClock_{};
     RECT lastMonitor_{};
     UINT lastDpi_ = 96;
+
+    void ToggleCalendar();
+    void TogglePrayer();
+    void ToggleEvents();
+    void StepExpand();
+    void StepPrayerExpand();
+    void StepEventsExpand();
+    void ResetCalendar();
+
+    MonthPanel month_;
+    bool expanded_ = false;
+    float expand_ = 0.0F;
+    ULONGLONG expandTick_ = 0;
+    unsigned monthVersion_ = 0;
+    static constexpr UINT_PTR kExpandTimerId = 4;
+    static constexpr UINT_PTR kMonthTimerId = 5;
+    static constexpr UINT_PTR kPrayerTimerId = 6;
+    static constexpr UINT_PTR kEventsTimerId = 7;
+    static constexpr UINT_PTR kCaretTimerId = 8;
+
+    bool eventsExpanded_ = false;
+    float eventsExpand_ = 0.0F;
+    ULONGLONG eventsExpandTick_ = 0;
+
+    bool prayerExpanded_ = false;
+    float prayerExpand_ = 0.0F;
+    ULONGLONG prayerExpandTick_ = 0;
+    RECT prayerToggleRect_{};
+    RECT prayerTitleRect_{};
+
+    UpdateStatus update_;
+    bool updateAlert_ = false;
+    std::function<void()> updateHandler_;
+    RECT notesRect_{};
+    RECT installRect_{};
+    int hotFooter_ = 0;
+    int pressTarget_ = 0;
+    bool pinned_ = false;
+    RECT openRect_{};
+    RECT pinRect_{};
+    RECT menuRect_{};
+    std::function<void(int)> menuHandler_;
+
+    bool menuOpen_ = false;
+    int menuHot_ = -1;
+    RECT menuRows_[3]{};
 };
 
-}  // namespace segah
+}

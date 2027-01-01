@@ -89,13 +89,23 @@ bool CompositionSurface::EnsureSurface(int width, int height) {
     if (context_ == nullptr || swapChain_ == nullptr || width <= 0 || height <= 0) {
         return false;
     }
-    if (targetBitmap_ != nullptr && width == surfaceWidth_ && height == surfaceHeight_) {
+    if (targetBitmap_ != nullptr && width <= surfaceWidth_ && height <= surfaceHeight_) {
         return true;
+    }
+    if (width > surfaceWidth_) {
+        surfaceWidth_ = width;
+    }
+    if (height > surfaceHeight_) {
+        surfaceHeight_ = height;
     }
     context_->SetTarget(nullptr);
     targetBitmap_.Reset();
-    if (FAILED(swapChain_->ResizeBuffers(0, static_cast<UINT>(width), static_cast<UINT>(height),
-                                         DXGI_FORMAT_UNKNOWN, 0))) {
+    if (FAILED(swapChain_->ResizeBuffers(0, static_cast<UINT>(surfaceWidth_),
+                                         static_cast<UINT>(surfaceHeight_), DXGI_FORMAT_UNKNOWN,
+                                         0))) {
+        if (device_ != nullptr) {
+            device_->MarkDeviceLost();
+        }
         return false;
     }
     Microsoft::WRL::ComPtr<IDXGISurface> surface;
@@ -110,8 +120,6 @@ bool CompositionSurface::EnsureSurface(int width, int height) {
         return false;
     }
     context_->SetTarget(targetBitmap_.Get());
-    surfaceWidth_ = width;
-    surfaceHeight_ = height;
     return true;
 }
 
@@ -119,10 +127,18 @@ bool CompositionSurface::Present() {
     if (swapChain_ == nullptr || device_ == nullptr || device_->CompositionDevice() == nullptr) {
         return false;
     }
-    if (FAILED(swapChain_->Present(0, 0))) {
+    const HRESULT result = swapChain_->Present(0, 0);
+    if (FAILED(result)) {
+        if (result == DXGI_ERROR_DEVICE_REMOVED || result == DXGI_ERROR_DEVICE_RESET ||
+            (device_ != nullptr && device_->D3DDevice() != nullptr &&
+             device_->D3DDevice()->GetDeviceRemovedReason() != S_OK)) {
+            if (device_ != nullptr) {
+                device_->MarkDeviceLost();
+            }
+        }
         return false;
     }
     return SUCCEEDED(device_->CompositionDevice()->Commit());
 }
 
-}  // namespace segah
+}

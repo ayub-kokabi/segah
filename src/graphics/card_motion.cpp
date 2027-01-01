@@ -78,4 +78,4 @@ bool CardMotion::Tick() {
     return finished;
 }
 
-}  // namespace segah
+}

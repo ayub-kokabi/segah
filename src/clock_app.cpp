@@ -1,120 +1,35 @@
 #include "clock_app.hpp"
 
-#include <winreg.h>
+#include <dwmapi.h>
+#include <shellapi.h>
 
 #include <algorithm>
-#include <cwchar>
+#include <cstdint>
 #include <iterator>
 #include <string>
+#include <vector>
 
+#include "app_info.hpp"
 #include "app_messages.hpp"
+#include "jalali.hpp"
+#include "log.hpp"
+#include "offline_db.hpp"
 #include "resource_ids.hpp"
+#include "ui_theme.hpp"
 #include "window_proc.hpp"
 
 namespace segah {
 namespace {
 
 constexpr wchar_t kMessageWindowClass[] = L"SegahMessageWindow";
-
-// Run-at-logon entry that the tray menu toggles. It lives in the current user's
-// own Run key, so it never needs elevation and is easy to remove again.
-constexpr wchar_t kRunKeyPath[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-constexpr wchar_t kRunValueName[] = L"Segah";
-
-std::wstring QuotedExecutablePath() {
-    wchar_t buffer[MAX_PATH * 2]{};
-    const DWORD length = GetModuleFileNameW(nullptr, buffer, static_cast<DWORD>(std::size(buffer)));
-    if (length == 0 || length >= std::size(buffer)) {
-        return {};
-    }
-    return L"\"" + std::wstring(buffer, length) + L"\"";
-}
-
-bool StartupEntryEnabled() {
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKeyPath, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) {
-        return false;
-    }
-    wchar_t value[1024]{};
-    DWORD bytes = sizeof(value);
-    DWORD type = 0;
-    const LONG status = RegQueryValueExW(key, kRunValueName, nullptr, &type,
-                                         reinterpret_cast<BYTE*>(value), &bytes);
-    RegCloseKey(key);
-    if (status != ERROR_SUCCESS || type != REG_SZ) {
-        return false;
-    }
-    const std::wstring command = QuotedExecutablePath();
-    return !command.empty() && command == value;
-}
-
-bool SetStartupEntry(bool enabled) {
-    HKEY key = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKeyPath, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key,
-                        nullptr) != ERROR_SUCCESS) {
-        return false;
-    }
-    LONG status = ERROR_SUCCESS;
-    const std::wstring command = QuotedExecutablePath();
-    if (!enabled) {
-        status = RegDeleteValueW(key, kRunValueName);
-        if (status == ERROR_FILE_NOT_FOUND) {
-            status = ERROR_SUCCESS;
-        }
-    } else if (command.empty()) {
-        status = ERROR_INVALID_PARAMETER;
-    } else {
-        status = RegSetValueExW(key, kRunValueName, 0, REG_SZ,
-                                reinterpret_cast<const BYTE*>(command.c_str()),
-                                static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t)));
-    }
-    RegCloseKey(key);
-    return status == ERROR_SUCCESS;
-}
-
-// Running at logon is on unless the user turns it off, so a fresh copy starts
-// itself with Windows. The choice is remembered separately from the Run entry,
-// otherwise an unchecked menu item would silently come back on the next launch.
-constexpr wchar_t kSettingsKeyPath[] = L"Software\\AyubSoftware\\Segah";
-constexpr wchar_t kStartAtLogonValue[] = L"StartAtLogon";
-
-bool StartAtLogonPreferred() {
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, kSettingsKeyPath, 0, KEY_QUERY_VALUE, &key) !=
-        ERROR_SUCCESS) {
-        return true;
-    }
-    DWORD value = 0;
-    DWORD bytes = sizeof(value);
-    DWORD type = 0;
-    const LONG status = RegQueryValueExW(key, kStartAtLogonValue, nullptr, &type,
-                                         reinterpret_cast<BYTE*>(&value), &bytes);
-    RegCloseKey(key);
-    if (status != ERROR_SUCCESS || type != REG_DWORD || bytes != sizeof(value)) {
-        return true;
-    }
-    return value != 0;
-}
-
-void RememberStartAtLogon(bool enabled) {
-    HKEY key = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsKeyPath, 0, nullptr, 0, KEY_SET_VALUE, nullptr,
-                        &key, nullptr) != ERROR_SUCCESS) {
-        return;
-    }
-    const DWORD value = enabled ? 1 : 0;
-    RegSetValueExW(key, kStartAtLogonValue, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value),
-                   sizeof(value));
-    RegCloseKey(key);
-}
+constexpr ULONGLONG kIconSettleMs = 700;
 
 bool SameOccasions(const std::vector<Occasion>& a, const std::vector<Occasion>& b) {
     if (a.size() != b.size()) {
         return false;
     }
     for (size_t index = 0; index < a.size(); ++index) {
-        if (a[index].text != b[index].text || a[index].url != b[index].url ||
-            a[index].holiday != b[index].holiday) {
+        if (a[index].text != b[index].text || a[index].holiday != b[index].holiday) {
             return false;
         }
     }
@@ -122,15 +37,23 @@ bool SameOccasions(const std::vector<Occasion>& a, const std::vector<Occasion>& 
 }
 
 bool SameContent(const PopoverContent& a, const PopoverContent& b) {
-    return a.hasHijri == b.hasHijri && a.holiday == b.holiday && a.holidayKnown == b.holidayKnown &&
-           a.fromApi == b.fromApi && SameOccasions(a.occasions, b.occasions) &&
+    return a.hasHijri == b.hasHijri && a.showHijri == b.showHijri && a.holiday == b.holiday &&
+           a.hasData == b.hasData && SameOccasions(a.occasions, b.occasions) &&
            a.jalali.year == b.jalali.year && a.jalali.month == b.jalali.month &&
            a.jalali.day == b.jalali.day && a.gregorian.year == b.gregorian.year &&
            a.gregorian.month == b.gregorian.month && a.gregorian.day == b.gregorian.day &&
            a.hijri.year == b.hijri.year && a.hijri.month == b.hijri.month &&
            a.hijri.day == b.hijri.day && a.jalaliMonthName == b.jalaliMonthName &&
            a.gregorianMonthName == b.gregorianMonthName && a.hijriMonthName == b.hijriMonthName &&
-           a.weekday == b.weekday;
+           a.weekday == b.weekday && a.prayer.visible == b.prayer.visible &&
+           a.prayer.alert == b.prayer.alert && a.prayer.text == b.prayer.text &&
+           a.prayerTimes.valid == b.prayerTimes.valid &&
+           a.prayerTimes.fajr == b.prayerTimes.fajr &&
+           a.prayerTimes.sunrise == b.prayerTimes.sunrise &&
+           a.prayerTimes.dhuhr == b.prayerTimes.dhuhr &&
+           a.prayerTimes.sunset == b.prayerTimes.sunset &&
+           a.prayerTimes.maghrib == b.prayerTimes.maghrib &&
+           a.prayerTimes.midnight == b.prayerTimes.midnight && a.prayerCity == b.prayerCity;
 }
 
 bool SameDate(const Date& a, const Date& b) {
@@ -140,13 +63,13 @@ bool SameDate(const Date& a, const Date& b) {
 bool SameSnapshot(const CalendarSnapshot& a, const CalendarSnapshot& b) {
     return a.valid == b.valid && SameDate(a.jalali, b.jalali) &&
            SameDate(a.gregorian, b.gregorian) && SameDate(a.hijri, b.hijri) &&
-           a.jalaliMonthName == b.jalaliMonthName && a.hijriMonthName == b.hijriMonthName &&
            a.holiday == b.holiday && SameOccasions(a.occasions, b.occasions);
 }
 
 bool IsNativeTooltipClass(const wchar_t* className) {
     static const wchar_t* const kTooltipClasses[] = {
         L"tooltips_class32",
+        L"ClockTooltipWindow",
         L"XamlExplorerHostIslandWindow",
         L"Xaml_WindowedPopupClass",
         L"Windows.UI.Core.CoreWindow",
@@ -188,8 +111,7 @@ BOOL CALLBACK HideNativeTooltipProc(HWND window, LPARAM lParam) {
     if (width <= 0 || height <= 0 || width > 480 || height > 200) {
         return TRUE;
     }
-    // Never hide a window that substantially covers the clock button itself;
-    // that window is the clock host, not its transient tooltip.
+
     RECT overlap{};
     if (IntersectRect(&overlap, &rect, &context->clock) != 0) {
         const long long overlapArea =
@@ -208,7 +130,115 @@ BOOL CALLBACK HideNativeTooltipProc(HWND window, LPARAM lParam) {
     return TRUE;
 }
 
-}  // namespace
+bool GetTrayIconRect(HWND owner, RECT& rect) {
+    if (owner == nullptr) {
+        return false;
+    }
+    NOTIFYICONIDENTIFIER id{};
+    id.cbSize = sizeof(id);
+    id.hWnd = owner;
+    id.uID = 1;
+    return SUCCEEDED(Shell_NotifyIconGetRect(&id, &rect));
+}
+
+bool IsPointOnTrayIcon(HWND owner, POINT point) {
+    RECT rect{};
+    return GetTrayIconRect(owner, rect) && PtInRect(&rect, point) != FALSE;
+}
+
+bool IsFullscreenActive() {
+    QUERY_USER_NOTIFICATION_STATE state = QUNS_ACCEPTS_NOTIFICATIONS;
+    if (FAILED(SHQueryUserNotificationState(&state))) {
+        return false;
+    }
+    return state == QUNS_BUSY || state == QUNS_RUNNING_D3D_FULL_SCREEN ||
+           state == QUNS_PRESENTATION_MODE;
+}
+
+bool WindowIsCloaked(HWND window) {
+    DWORD cloaked = 0;
+    return SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
+           cloaked != 0;
+}
+
+bool WindowIsTransparent(HWND window) {
+    const LONG_PTR exStyle = GetWindowLongPtrW(window, GWL_EXSTYLE);
+    if ((exStyle & WS_EX_TRANSPARENT) != 0) {
+        return true;
+    }
+    if ((exStyle & WS_EX_LAYERED) != 0) {
+        COLORREF key = 0;
+        BYTE alpha = 255;
+        DWORD flags = 0;
+        if (GetLayeredWindowAttributes(window, &key, &alpha, &flags) != 0 &&
+            (flags & LWA_ALPHA) != 0 && alpha == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool WindowCoversPointOpaquely(HWND window, const POINT& point) {
+    if (IsWindowVisible(window) == 0 || WindowIsCloaked(window) || WindowIsTransparent(window)) {
+        return false;
+    }
+    RECT rect{};
+    if (GetWindowRect(window, &rect) == 0) {
+        return false;
+    }
+    return PtInRect(&rect, point) != FALSE;
+}
+
+void DeleteStagedInstallers() {
+    wchar_t temp[MAX_PATH * 2]{};
+    const DWORD length = GetTempPathW(static_cast<DWORD>(std::size(temp)), temp);
+    if (length == 0 || length >= std::size(temp)) {
+        return;
+    }
+    const std::wstring dir(temp, length);
+    WIN32_FIND_DATAW data{};
+    HANDLE find = FindFirstFileW((dir + L"segah-setup-*.exe").c_str(), &data);
+    if (find == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    do {
+        DeleteFileW((dir + data.cFileName).c_str());
+    } while (FindNextFileW(find, &data) != FALSE);
+    FindClose(find);
+}
+
+Date LocalToday() {
+    SYSTEMTIME local{};
+    GetLocalTime(&local);
+    return {static_cast<int>(local.wYear), static_cast<int>(local.wMonth),
+            static_cast<int>(local.wDay)};
+}
+
+constexpr const wchar_t* kPrayerNames[6] = {
+    L"اذان صبح",    L"طلوع خورشید", L"اذان ظهر",
+    L"غروب خورشید", L"اذان مغرب",   L"نیمه‌شب شرعی",
+};
+
+std::wstring FormatPrayerClock(int minutes) {
+    wchar_t buffer[8]{};
+    swprintf(buffer, std::size(buffer), L"%d:%02d", minutes / 60, minutes % 60);
+    return buffer;
+}
+
+std::wstring FormatPrayerCountdown(int minutesLeft, int prayerIndex, int prayerTime) {
+    const int hours = minutesLeft / 60;
+    const int rest = minutesLeft % 60;
+    std::wstring text;
+    if (hours > 0) text = std::to_wstring(hours) + L" ساعت";
+    if (hours > 0 && rest > 0) text += L" و ";
+    if (rest > 0 || hours == 0) text += std::to_wstring(rest) + L" دقیقه";
+    text += L" تا ";
+    text += kPrayerNames[prayerIndex];
+    text += L" (" + FormatPrayerClock(prayerTime) + L")";
+    return ToPersianDigits(text);
+}
+
+}
 
 ClockApp* ClockApp::mouseHookOwner_ = nullptr;
 
@@ -223,49 +253,188 @@ bool ClockApp::Initialize() {
         return false;
     }
 
-    icon_ = LoadIconW(instance_, MAKEINTRESOURCEW(IDI_APP_ICON));
-    if (icon_ == nullptr) {
-        icon_ = LoadIconW(nullptr, IDI_APPLICATION);
+    sqlite3* const db = OpenOfflineDb();
+    if (db == nullptr) {
+        log::NotifyError(
+            L"فایل دادهٔ db.sqlite در کنار برنامه یافت نشد.\n"
+            L"برنامه بدون دادهٔ تقویم اجرا نمی‌شود.");
+        return false;
     }
-    if (icon_ == nullptr) {
+    sqlite3_close(db);
+    DeleteStagedInstallers();
+
+    const int iconCx = GetSystemMetrics(SM_CXSMICON);
+    const int iconCy = GetSystemMetrics(SM_CYSMICON);
+    iconLight_ = static_cast<HICON>(LoadImageW(
+        instance_, MAKEINTRESOURCEW(IDI_APP_ICON_LIGHT), IMAGE_ICON, iconCx, iconCy, LR_SHARED));
+    iconDark_ = static_cast<HICON>(LoadImageW(
+        instance_, MAKEINTRESOURCEW(IDI_APP_ICON_DARK), IMAGE_ICON, iconCx, iconCy, LR_SHARED));
+    if (iconLight_ == nullptr || iconDark_ == nullptr) {
+        const HICON fallback = LoadIconW(nullptr, IDI_APPLICATION);
+        if (iconLight_ == nullptr) {
+            iconLight_ = fallback;
+        }
+        if (iconDark_ == nullptr) {
+            iconDark_ = fallback;
+        }
+    }
+    if (iconLight_ == nullptr || iconDark_ == nullptr) {
+        log::Error(L"app: failed to load icon (error %lu)", GetLastError());
         return false;
     }
 
     taskbarCreatedMessage_ = RegisterWindowMessageW(L"TaskbarCreated");
 
     if (!CreateMessageWindow()) {
+        log::Error(L"app: failed to create message window (error %lu)", GetLastError());
         return false;
     }
     if (!graphics_.Initialize(instance_)) {
+        log::Error(L"app: graphics initialization failed");
         return false;
     }
-    if (!tooltip_.Create(graphics_, instance_)) {
-        return false;
+    settingsStore_.Load(settings_);
+    if (settings_.cityName.empty()) {
+        settings_.cityName = kDefaultCityName;
     }
-    tooltip_.SetAboutHandler([this] { ShowAbout(); });
-    if (!about_.Create(graphics_, instance_)) {
+    if (!CreateGraphicsWindows()) {
         return false;
     }
 
-    // The tray toggle starts out checked, so a fresh copy registers itself for
-    // logon; an earlier "off" choice is respected and never re-enabled here.
-    if (StartAtLogonPreferred()) {
-        SetStartupEntry(true);
-    }
+    ApplyStartupEntry(settings_.startAtLogon);
 
+    controller_.RequestStartupAnnouncement();
+    PrimePrayerTimes();
+    ResolveAndApplyTheme();
     locator_.Start();
-    calendar_.Start();
     calendar_.RequestToday();
+    calendar_.RequestCities();
+    RefreshPopoverContent(calendar_.Snapshot());
+    UpdatePrayerState();
     AddTrayIcon();
 
-    // Every click is checked at once against the cards, so a click on any other
-    // window closes them immediately instead of waiting for the pointer to
-    // wander away on its own. A failure here only loses that shortcut.
-    mouseHookOwner_ = this;
-    mouseHook_ = SetWindowsHookExW(WH_MOUSE_LL, MouseHookProc, instance_, 0);
-
-    pollTimerId_ = SetTimer(window_, kPollTimerId, kPollIntervalMs, nullptr);
+    pollTimerId_ = SetTimer(window_, kPollTimerId, kPollIntervalIdleMs, nullptr);
+    if (pollTimerId_ == 0) {
+        log::Error(L"app: SetTimer failed (error %lu)", GetLastError());
+    }
+    UpdateHooks();
     return pollTimerId_ != 0;
+}
+
+bool ClockApp::CreateGraphicsWindows() {
+    if (!tooltip_.Create(graphics_, instance_)) {
+        log::Error(L"app: tooltip window creation failed");
+        return false;
+    }
+    tooltip_.SetUpdateHandler([this] { updater_.Install(); });
+    tooltip_.SetMenuHandler([this](int index) {
+        PostMessageW(window_, WM_COMMAND,
+                     index == 0 ? kTraySettingsCommand
+                                : index == 1 ? kTrayAboutCommand : kTrayExitCommand,
+                     0);
+    });
+    if (!about_.Create(graphics_, instance_)) {
+        log::Error(L"app: about window creation failed");
+        return false;
+    }
+    about_.SetBackHandler([this] {
+        if (aboutReturnToPopover_) {
+            aboutReturnToPopover_ = false;
+            BeginReturnGrace();
+        }
+    });
+    if (!settingsWindow_.Create(graphics_, instance_)) {
+        log::Error(L"app: settings window creation failed");
+        return false;
+    }
+    settingsWindow_.SetBackHandler([this] {
+        if (aboutReturnToPopover_) {
+            aboutReturnToPopover_ = false;
+            BeginReturnGrace();
+        }
+    });
+    settingsWindow_.SetChangedHandler([this](const AppSettings& changed) {
+        settings_ = changed;
+        settingsStore_.Save(settings_);
+        ++settingsVersion_;
+        ApplySettingsChange();
+    });
+    if (!trayMenu_.Create(graphics_, instance_)) {
+        log::Error(L"app: tray menu creation failed");
+        return false;
+    }
+    return true;
+}
+
+void ClockApp::ApplyThemeToWindows() {
+    const UiPalette& palette = PaletteFor(themeId_);
+    tooltip_.SetPalette(palette);
+    about_.SetPalette(palette);
+    about_.SetAppIcon(themeId_ == ThemeId::Dark ? IconId::AppDark : IconId::AppLight);
+    settingsWindow_.SetPalette(palette);
+    trayMenu_.SetPalette(palette);
+}
+
+void ClockApp::RecoverGraphics() {
+    if (shuttingDown_) {
+        return;
+    }
+    log::Error(L"app: graphics device lost; recreating windows");
+    ResetHover();
+    tooltip_.Destroy();
+    about_.Destroy();
+    settingsWindow_.Destroy();
+    trayMenu_.Destroy();
+    graphics_.Shutdown();
+    if (!graphics_.Initialize(instance_)) {
+        log::Error(L"app: graphics reinitialization failed");
+        return;
+    }
+    if (!CreateGraphicsWindows()) {
+        log::Error(L"app: window recreation failed");
+        return;
+    }
+    ApplyThemeToWindows();
+    settingsWindow_.SetSettings(settings_);
+    settingsWindow_.SetCities(calendar_.Cities());
+    citiesPushed_ = true;
+    hasShownContent_ = false;
+    shownContent_ = {};
+    controller_.ResetHover();
+}
+
+void ClockApp::UpdateHooks() {
+    if (shuttingDown_ || instance_ == nullptr) {
+        return;
+    }
+    RECT cardRect{};
+    const bool cardOpen = about_.ScreenRect(cardRect) || settingsWindow_.ScreenRect(cardRect);
+    const bool needMouse = tooltip_.IsVisible() || cardOpen || trayMenu_.IsVisible();
+    if (needMouse && mouseHook_ == nullptr) {
+        mouseHookOwner_ = this;
+        mouseHook_ = SetWindowsHookExW(WH_MOUSE_LL, MouseHookProc, instance_, 0);
+    } else if (!needMouse && mouseHook_ != nullptr) {
+        UnhookWindowsHookEx(mouseHook_);
+        mouseHook_ = nullptr;
+    }
+}
+
+void ClockApp::UpdatePollTimer() {
+    if (window_ == nullptr || pollTimerId_ == 0 || shuttingDown_) {
+        return;
+    }
+    RECT cardRect{};
+    const bool cardOpen = about_.ScreenRect(cardRect) || settingsWindow_.ScreenRect(cardRect);
+    const bool active = tooltip_.IsVisible() || trayMenu_.IsVisible() || cardOpen ||
+                        controller_.AnnouncementActive() || controller_.StartupPending() ||
+                        controller_.GraceActive() || controller_.Hovering() ||
+                        hoverSinceTick_ != 0;
+    if (active == pollActive_) {
+        return;
+    }
+    pollActive_ = active;
+    SetTimer(window_, kPollTimerId, active ? kPollIntervalActiveMs : kPollIntervalIdleMs,
+             nullptr);
 }
 
 bool ClockApp::CreateMessageWindow() {
@@ -280,8 +449,6 @@ bool ClockApp::CreateMessageWindow() {
         return false;
     }
 
-    // A 1x1 window gives the tray menu a real foreground owner. It is moved
-    // completely off screen and is never shown to the user.
     window_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED, kMessageWindowClass, L"Segah",
                               WS_POPUP, -32000, -32000, 1, 1, nullptr, nullptr, instance_, this);
     if (window_ == nullptr) {
@@ -322,8 +489,9 @@ void ClockApp::Shutdown() {
 
     tooltip_.Destroy();
     about_.Destroy();
+    settingsWindow_.Destroy();
+    trayMenu_.Destroy();
     graphics_.Shutdown();
-    calendar_.Stop();
     locator_.Stop();
     tray_.Remove();
 
@@ -351,6 +519,9 @@ LRESULT ClockApp::HandleMessage(HWND window, UINT message, WPARAM wParam, LPARAM
             return 0;
         case WM_COMMAND:
             switch (LOWORD(wParam)) {
+                case kTraySettingsCommand:
+                    ShowSettings();
+                    break;
                 case kTrayAboutCommand:
                     ShowAbout();
                     break;
@@ -374,10 +545,16 @@ LRESULT ClockApp::HandleMessage(HWND window, UINT message, WPARAM wParam, LPARAM
                 Shutdown();
             }
             return 0;
+        case WM_DWMCOLORIZATIONCOLORCHANGED:
+        case WM_THEMECHANGED:
+        case WM_SYSCOLORCHANGE:
+            SyncTrayIcon();
+            return 0;
         case WM_TIMECHANGE:
         case WM_DISPLAYCHANGE:
         case WM_SETTINGCHANGE:
         case WM_DPICHANGED:
+            SyncTrayIcon();
             ResetHover();
             return 0;
         case WM_POWERBROADCAST:
@@ -413,18 +590,26 @@ void ClockApp::OnPoll() {
     if (shuttingDown_) {
         return;
     }
+    if (graphics_.DeviceLost()) {
+        RecoverGraphics();
+        return;
+    }
+
     const ULONGLONG now = GetTickCount64();
     if (!tray_.IsAdded() && now - lastTrayRetryTick_ >= kTrayRetryIntervalMs) {
         AddTrayIcon();
     }
+    if (now - lastIconCheckTick_ >= 2000) {
+        lastIconCheckTick_ = now;
+        SyncTrayIcon();
+    }
     calendar_.RequestToday();
 
-    // Keep the cards above every other window, including other topmost ones
-    // that appear later (taskbar flyouts, notifications, full-screen apps).
     if (now - lastTopMostTick_ >= kTopMostReassertIntervalMs) {
         lastTopMostTick_ = now;
         tooltip_.EnsureTopMost();
         about_.EnsureTopMost();
+        settingsWindow_.EnsureTopMost();
     }
 
     placements_ = locator_.Placements();
@@ -432,9 +617,6 @@ void ClockApp::OnPoll() {
     POINT cursor{};
     const bool haveCursor = GetCursorPos(&cursor) != FALSE;
 
-    // The active placement is the taskbar whose clock sits under the cursor.
-    // While the pointer is elsewhere (on the popover, say) the previous one is
-    // kept as long as its taskbar still exists, so the card does not jump.
     bool foundUnderCursor = false;
     if (haveCursor) {
         for (const ClockPlacement& candidate : placements_) {
@@ -471,149 +653,149 @@ void ClockApp::OnPoll() {
     }
 
     RefreshPopoverContent(calendar_.Snapshot());
+    ResolveAndApplyTheme();
+    UpdatePrayerState();
 
-    // While the About card is up it owns the screen: the calendar popover goes
-    // away at once, without its closing animation, and stays away until the user
-    // comes back, instead of lingering beside or behind the About card.
-    RECT aboutRect{};
-    if (about_.ScreenRect(aboutRect)) {
-        if (hovering_ || tooltip_.IsVisible()) {
-            hovering_ = false;
-            hasShownContent_ = false;
-            tooltip_.HideNow();
-        }
+    updater_.Tick();
+    const UpdateStatus update = updater_.Status();
+    tooltip_.SetUpdate(update);
+    if (update.state == UpdateState::Ready && updater_.Apply()) {
+        Shutdown();
         return;
     }
-
-    // First run after install: keep the popover on screen until the user
-    // clicks outside or moves onto the clock, where normal hover takes over.
-    if (revealOnStart_ && haveCursor && placement_.valid && CursorOverClock(placement_, cursor)) {
-        revealOnStart_ = false;
-    }
-    if (revealOnStart_) {
-        if (placement_.valid && placement_.taskbarVisible) {
-            if (!tooltip_.IsVisible()) {
-                if (tooltip_.Show(popoverContent_, placement_.clock, placement_.monitor,
-                                  placement_.dpi)) {
-                    shownContent_ = popoverContent_;
-                    hasShownContent_ = true;
-                    hovering_ = true;
-                }
-            } else if (hasShownContent_ && !SameContent(shownContent_, popoverContent_) &&
-                       tooltip_.Update(popoverContent_, placement_.clock, placement_.monitor,
-                                       placement_.dpi)) {
+    if (update.state != UpdateState::Available) {
+        updateAnnounced_ = false;
+    } else if (!updateAnnounced_ && !controller_.AnnouncementActive() && placement_.valid &&
+               placement_.taskbarVisible) {
+        updateAnnounced_ = true;
+        controller_.Announce(GetTickCount64() + 5000);
+        if (!tooltip_.IsVisible()) {
+            if (tooltip_.Show(popoverContent_, placement_.clock, placement_.monitor,
+                              placement_.dpi)) {
+                shownContent_ = popoverContent_;
+                hasShownContent_ = true;
+            }
+        } else {
+            if (tooltip_.UpdateContent(popoverContent_)) {
                 shownContent_ = popoverContent_;
             }
-            return;
+        }
+        tooltip_.NotifyUpdateAlert();
+    }
+
+    if (!citiesPushed_) {
+        std::vector<CityInfo> cities = calendar_.Cities();
+        if (!cities.empty()) {
+            citiesPushed_ = true;
+            settingsWindow_.SetCities(std::move(cities));
         }
     }
 
-    if (!haveCursor || !placement_.valid || !placement_.taskbarVisible) {
-        ResetHover();
-        return;
-    }
+    PopoverController::Input in;
+    in.now = now;
+    in.haveCursor = haveCursor;
+    in.taskbarValid = placement_.valid;
+    in.taskbarVisible = placement_.taskbarVisible;
+    in.fullscreen = IsFullscreenActive();
+    in.trayMenuVisible = trayMenu_.IsVisible();
+    RECT cardRect{};
+    in.cardWindowVisible = about_.ScreenRect(cardRect) || settingsWindow_.ScreenRect(cardRect);
+    in.tooltipVisible = tooltip_.IsVisible();
+    in.expanded = tooltip_.IsExpanded();
+    in.menuOpen = tooltip_.MenuOpen();
+    in.pinned = tooltip_.PinWanted();
+    in.searchFocused = tooltip_.SearchFocused();
 
-    const PopoverContent& content = popoverContent_;
-    const bool overClock = CursorOverClock(placement_, cursor);
-    // The card stays open while the pointer travels from the clock to one of
-    // the events, so its links can be clicked without the popover vanishing.
-    // It also forgives a near miss: within a short distance of the card or of
-    // the About card the popover waits, and only a clear move away closes it.
     const int dpi = placement_.dpi != 0 ? static_cast<int>(placement_.dpi) : 96;
     const int proximity = std::max(10, ((34 * dpi) + 48) / 96);
     const auto nearRect = [proximity](RECT rect, POINT point) {
         InflateRect(&rect, proximity, proximity);
         return PtInRect(&rect, point) != FALSE;
     };
-    const bool overPopover = tooltip_.IsVisible() && tooltip_.ContainsPoint(cursor, proximity);
-    const bool nearAbout = about_.ScreenRect(aboutRect) && nearRect(aboutRect, cursor);
-    if (!overClock && !overPopover && !nearAbout) {
-        clickSuppressed_ = false;
-        ResetHover();
-        return;
-    }
-
-    // A click on the clock belongs to Windows: it opens the calendar flyout.
-    // Do not immediately cover that flyout with our own popover. Wait until
-    // the pointer actually leaves the clock before offering the popover again.
+    const bool overClock =
+        haveCursor && placement_.valid && CursorOverClock(placement_, cursor);
+    in.overClock = overClock;
+    in.overPopover = haveCursor && tooltip_.IsVisible() &&
+                     tooltip_.ContainsHoverPoint(cursor, proximity);
+    RECT aboutRect{};
+    in.nearAbout = haveCursor && about_.ScreenRect(aboutRect) && nearRect(aboutRect, cursor);
+    in.taskbarUnderClock =
+        overClock ? TaskbarIsUnderClock(placement_) : true;
+    in.clockButtonDown = overClock && (GetAsyncKeyState(VK_LBUTTON) < 0 ||
+                                       GetAsyncKeyState(VK_RBUTTON) < 0 ||
+                                       GetAsyncKeyState(VK_MBUTTON) < 0);
     if (overClock) {
-        if (GetAsyncKeyState(VK_LBUTTON) < 0 || GetAsyncKeyState(VK_RBUTTON) < 0 ||
-            GetAsyncKeyState(VK_MBUTTON) < 0) {
-            clickSuppressed_ = true;
-            ResetHover();
-            return;
+        SuppressNativeClockTooltip(placement_);
+    }
+    if (overClock && !in.tooltipVisible) {
+        if (hoverSinceTick_ == 0) {
+            hoverSinceTick_ = now;
         }
-        if (clickSuppressed_) {
-            ResetHover();
-            return;
-        }
+        in.hoverDelayElapsed = now - hoverSinceTick_ >= kPopoverHoverDelayMs;
+    } else if (!overClock) {
+        hoverSinceTick_ = 0;
     }
 
-    SuppressNativeClockTooltip(placement_);
-    if (!TaskbarIsUnderClock(placement_)) {
-        ResetHover();
-        return;
+    const PopoverController::Output out = controller_.Tick(in);
+    switch (out.command) {
+        case PopoverController::Command::Show:
+            if (!tooltip_.IsVisible()) {
+                if (placement_.valid &&
+                    tooltip_.Show(popoverContent_, placement_.clock, placement_.monitor,
+                                  placement_.dpi)) {
+                    shownContent_ = popoverContent_;
+                    hasShownContent_ = true;
+                } else {
+                    controller_.NotifyShowFailed();
+                }
+            } else if (out.updateContent ||
+                       (hasShownContent_ && !SameContent(shownContent_, popoverContent_))) {
+                if (tooltip_.UpdateContent(popoverContent_)) {
+                    shownContent_ = popoverContent_;
+                }
+            }
+            break;
+        case PopoverController::Command::Hide:
+            tooltip_.Hide();
+            break;
+        case PopoverController::Command::HideNow:
+            tooltip_.HideNow();
+            hoverSinceTick_ = 0;
+            hasShownContent_ = false;
+            break;
+        case PopoverController::Command::None:
+            break;
     }
 
-    if (hoverSinceTick_ == 0) {
-        hoverSinceTick_ = now;
-    }
-
-    // A click on the date belongs to Windows, so a pointer that is only passing
-    // over it should not open the card. Require a short steady hover first.
-    if (!tooltip_.IsVisible() && now - hoverSinceTick_ < kPopoverHoverDelayMs) {
-        return;
-    }
-
-    // Do not open the popover with the local fallback while the first API
-    // answer of the day is still on its way: when it lands a moment later the
-    // card would visibly grow by a row (the Hijri date). A short wait keeps
-    // the card stable; if the request takes longer, show the fallback anyway.
-    if (!tooltip_.IsVisible() && !content.fromApi && calendar_.IsPending() &&
-        now - hoverSinceTick_ < kPopoverDataWaitMs) {
-        return;
-    }
-
-    if (!hovering_) {
-        hovering_ = true;
-        if (!tooltip_.IsVisible() &&
-            tooltip_.Show(content, placement_.clock, placement_.monitor, placement_.dpi)) {
-            shownContent_ = content;
-            hasShownContent_ = true;
-        }
-        return;
-    }
-
-    if (!tooltip_.IsVisible()) {
-        if (tooltip_.Show(content, placement_.clock, placement_.monitor, placement_.dpi)) {
-            shownContent_ = content;
-            hasShownContent_ = true;
-        }
-        return;
-    }
-
-    if (hasShownContent_ && !SameContent(shownContent_, content) &&
-        tooltip_.Update(content, placement_.clock, placement_.monitor, placement_.dpi)) {
-        shownContent_ = content;
-    }
+    UpdateHooks();
+    UpdatePollTimer();
 }
 
 void ClockApp::RefreshPopoverContent(const CalendarSnapshot& snapshot) {
-    SYSTEMTIME localTime{};
-    GetLocalTime(&localTime);
-    const Date today{
-        static_cast<int>(localTime.wYear),
-        static_cast<int>(localTime.wMonth),
-        static_cast<int>(localTime.wDay),
-    };
+    const Date today = LocalToday();
     if (contentDayValid_ && SameDate(contentDay_, today) &&
-        SameSnapshot(contentSnapshot_, snapshot)) {
+        SameSnapshot(contentSnapshot_, snapshot) && contentSettingsVersion_ == settingsVersion_) {
         return;
     }
+    const PrayerAnnouncement prayer = popoverContent_.prayer;
+    const PrayerTimes prayerTimes = popoverContent_.prayerTimes;
     popoverContent_ = MakePopoverContent(snapshot);
+    popoverContent_.holidaysOnly = settings_.holidaysOnly;
+    popoverContent_.showHijri = settings_.showHijri;
+    popoverContent_.prayerCity =
+        settings_.cityName.empty() ? kDefaultCityName : settings_.cityName;
+    popoverContent_.prayer = prayer;
+    popoverContent_.prayerTimes = prayerTimes;
+    if (settings_.holidaysOnly) {
+        auto& occasions = popoverContent_.occasions;
+        occasions.erase(std::remove_if(occasions.begin(), occasions.end(),
+                                       [](const Occasion& occasion) { return !occasion.holiday; }),
+                        occasions.end());
+    }
     contentSnapshot_ = snapshot;
     contentDay_ = today;
     contentDayValid_ = true;
+    contentSettingsVersion_ = settingsVersion_;
 }
 
 void ClockApp::SuppressNativeClockTooltip(const ClockPlacement& placement) {
@@ -627,9 +809,16 @@ void ClockApp::SuppressNativeClockTooltip(const ClockPlacement& placement) {
     EnumWindows(HideNativeTooltipProc, reinterpret_cast<LPARAM>(&context));
 }
 
+void ClockApp::BeginReturnGrace() {
+    controller_.BeginReturnGrace(GetTickCount64());
+}
+
 void ClockApp::ResetHover() {
     hoverSinceTick_ = 0;
-    hovering_ = false;
+    controller_.ResetHover();
+    if (tooltip_.MenuOpen()) {
+        return;
+    }
     hasShownContent_ = false;
     tooltip_.Hide();
 }
@@ -647,11 +836,6 @@ LRESULT CALLBACK ClockApp::MouseHookProc(int code, WPARAM wParam, LPARAM lParam)
     return CallNextHookEx(nullptr, code, wParam, lParam);
 }
 
-// A click outside every card closes them all at once: the popover leaves the
-// screen without its closing animation and the About card is hidden, so the
-// window that was just clicked is never left with a lingering topmost card in
-// front of it. A click inside a card belongs to that card, so its links and
-// buttons keep working.
 void ClockApp::DismissForOutsideClick(POINT screenPoint) {
     if (shuttingDown_) {
         return;
@@ -659,18 +843,37 @@ void ClockApp::DismissForOutsideClick(POINT screenPoint) {
     const bool popoverOpen = tooltip_.IsVisible();
     RECT aboutRect{};
     const bool aboutOpen = about_.ScreenRect(aboutRect);
-    if (!popoverOpen && !aboutOpen) {
+    RECT settingsRect{};
+    const bool settingsOpen = settingsWindow_.ScreenRect(settingsRect);
+    const bool trayMenuOpen = trayMenu_.IsVisible();
+    if (!popoverOpen && !aboutOpen && !settingsOpen && !trayMenuOpen) {
         return;
     }
+    if (popoverOpen && !aboutOpen && !settingsOpen && !trayMenuOpen &&
+        IsPointOnTrayIcon(window_, screenPoint)) {
+        return;
+    }
+
     if (popoverOpen && tooltip_.ContainsPoint(screenPoint)) {
         return;
     }
     if (aboutOpen && PtInRect(&aboutRect, screenPoint) != FALSE) {
         return;
     }
-    tooltip_.HideNow();
+    if (settingsOpen && PtInRect(&settingsRect, screenPoint) != FALSE) {
+        return;
+    }
+    if (trayMenuOpen && trayMenu_.ContainsPoint(screenPoint)) {
+        return;
+    }
+    trayMenu_.Hide();
+    tooltip_.HideMenu();
+    if (!tooltip_.PinWanted() && !tooltip_.SearchFocused()) {
+        tooltip_.HideNow();
+    }
     about_.Hide();
-    revealOnStart_ = false;
+    settingsWindow_.Hide();
+    controller_.OnOutsideClick();
     ResetHover();
 }
 
@@ -688,17 +891,51 @@ bool ClockApp::TaskbarIsUnderClock(const ClockPlacement& placement) {
         (placement.clock.left + placement.clock.right) / 2,
         (placement.clock.top + placement.clock.bottom) / 2,
     };
+    const auto isShellClass = [](const wchar_t* className) {
+        return IsNativeTooltipClass(className) || wcscmp(className, L"SegahTooltipWindow") == 0;
+    };
+
     HWND hit = WindowFromPoint(center);
     if (hit == nullptr) {
         return false;
     }
-    wchar_t className[64]{};
-    if ((GetClassNameW(hit, className, static_cast<int>(std::size(className))) > 0) &&
-        (IsNativeTooltipClass(className) || wcscmp(className, L"SegahTooltipWindow") == 0)) {
+    wchar_t hitClass[64]{};
+    if ((GetClassNameW(hit, hitClass, static_cast<int>(std::size(hitClass))) > 0) &&
+        isShellClass(hitClass)) {
+        return true;
+    }
+    if (GetAncestor(hit, GA_ROOT) == placement.taskbarWindow) {
         return true;
     }
 
-    return GetAncestor(hit, GA_ROOT) == placement.taskbarWindow;
+    DWORD taskbarProcess = 0;
+    const DWORD taskbarThread = GetWindowThreadProcessId(placement.taskbarWindow, &taskbarProcess);
+    if (taskbarThread == 0) {
+        return false;
+    }
+
+    for (HWND window = GetTopWindow(nullptr); window != nullptr;
+         window = GetWindow(window, GW_HWNDNEXT)) {
+        if (!WindowCoversPointOpaquely(window, center)) {
+            continue;
+        }
+        if (GetAncestor(window, GA_ROOT) == placement.taskbarWindow) {
+            return true;
+        }
+        wchar_t className[64]{};
+        if (GetClassNameW(window, className, static_cast<int>(std::size(className))) > 0 &&
+            isShellClass(className)) {
+            return true;
+        }
+        DWORD processId = 0;
+        const DWORD threadId = GetWindowThreadProcessId(window, &processId);
+        if (threadId == taskbarThread && wcscmp(className, L"Progman") != 0 &&
+            wcscmp(className, L"WorkerW") != 0) {
+            return true;
+        }
+        return false;
+    }
+    return false;
 }
 
 void ClockApp::OnTrayEvent(LPARAM lParam) {
@@ -706,95 +943,416 @@ void ClockApp::OnTrayEvent(LPARAM lParam) {
         return;
     }
     const UINT event = LOWORD(lParam);
-    if (event == WM_CONTEXTMENU || event == NIN_SELECT || event == NIN_KEYSELECT) {
+    if (event == WM_CONTEXTMENU || event == NIN_KEYSELECT) {
         ShowTrayMenu();
+    } else if (event == NIN_SELECT) {
+        ShowPopoverFromTrayIcon();
+    }
+}
+
+HICON ClockApp::TaskbarIcon() const {
+    HICON lightBackgroundIcon = iconLight_ != nullptr ? iconLight_ : iconDark_;
+    HICON darkBackgroundIcon = iconDark_ != nullptr ? iconDark_ : iconLight_;
+    if (lightBackgroundIcon == nullptr) {
+        return nullptr;
+    }
+    const bool useLightBackgroundIcon = SystemTaskbarIsLight();
+    HICON preferred = useLightBackgroundIcon ? lightBackgroundIcon : darkBackgroundIcon;
+    if (preferred == nullptr) {
+        preferred = useLightBackgroundIcon ? darkBackgroundIcon : lightBackgroundIcon;
+    }
+    return preferred;
+}
+
+bool ClockApp::TrayIconSyncBlocked() const {
+    if (trayMenu_.IsVisible() || tooltip_.IsVisible()) {
+        return true;
+    }
+    RECT rect{};
+    if (about_.ScreenRect(rect) || settingsWindow_.ScreenRect(rect)) {
+        return true;
+    }
+    POINT cursor{};
+    if (GetCursorPos(&cursor) == FALSE) {
+        return false;
+    }
+    const UINT dpi = placement_.dpi != 0 ? placement_.dpi : GetDpiForWindow(window_);
+    const int pad = std::max(6, MulDiv(10, static_cast<int>(dpi == 0 ? 96 : dpi), 96));
+    if (GetTrayIconRect(window_, rect)) {
+        InflateRect(&rect, pad, pad);
+        if (PtInRect(&rect, cursor) != FALSE) {
+            return true;
+        }
+    }
+    if (placement_.valid) {
+        rect = placement_.clock;
+        InflateRect(&rect, pad, pad);
+        if (PtInRect(&rect, cursor) != FALSE) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void ClockApp::SyncTrayIcon() {
+    if (TrayIconSyncBlocked()) {
+        pendingIcon_ = nullptr;
+        pendingIconSince_ = 0;
+        return;
+    }
+    const HICON desired = TaskbarIcon();
+    if (desired == nullptr) {
+        return;
+    }
+    if (desired == trayIcon_) {
+        pendingIcon_ = nullptr;
+        pendingIconSince_ = 0;
+        return;
+    }
+    const ULONGLONG now = GetTickCount64();
+    if (desired != pendingIcon_) {
+        pendingIcon_ = desired;
+        pendingIconSince_ = now;
+        return;
+    }
+    if (now - pendingIconSince_ < kIconSettleMs) {
+        return;
+    }
+    if (tray_.IsAdded() && tray_.SetIcon(desired)) {
+        trayIcon_ = desired;
+        pendingIcon_ = nullptr;
+        pendingIconSince_ = 0;
     }
 }
 
 void ClockApp::AddTrayIcon() {
     lastTrayRetryTick_ = GetTickCount64();
-    if (tray_.IsAdded() || window_ == nullptr || icon_ == nullptr) {
+    if (tray_.IsAdded() || window_ == nullptr) {
         return;
     }
-    tray_.Add(window_, icon_, L"سه‌گاه");
+    const HICON icon = TaskbarIcon();
+    if (icon == nullptr) {
+        return;
+    }
+    const std::wstring version = AppVersion();
+    const std::wstring tooltip =
+        version.empty() ? std::wstring(L"سه‌گاه")
+                        : L"سه‌گاه - نسخهٔ " + ToPersianDigits(version);
+    tray_.Add(window_, icon, tooltip);
+    trayIcon_ = icon;
+    pendingIcon_ = nullptr;
+    pendingIconSince_ = 0;
+}
+
+void ClockApp::ShowPopoverFromTrayIcon() {
+    if (shuttingDown_ || window_ == nullptr) {
+        return;
+    }
+    if (tooltip_.IsVisible()) {
+        trayMenu_.Hide();
+        tooltip_.ClearPin();
+        tooltip_.HideMenu();
+        ResetHover();
+        tooltip_.HideNow();
+        controller_.Reset();
+        hasShownContent_ = false;
+        return;
+    }
+    RECT cardRect{};
+    if (about_.ScreenRect(cardRect) || settingsWindow_.ScreenRect(cardRect)) {
+        return;
+    }
+    trayMenu_.Hide();
+    RECT anchor{};
+    RECT monitor{};
+    UINT dpi = 96;
+    CardPlacement(anchor, monitor, dpi);
+    controller_.Reset();
+    if (tooltip_.Show(popoverContent_, anchor, monitor, dpi)) {
+        shownContent_ = popoverContent_;
+        hasShownContent_ = true;
+        controller_.NotifyTrayShown();
+    }
+    UpdateHooks();
+    UpdatePollTimer();
 }
 
 void ClockApp::ShowTrayMenu() {
-    if (menuOpen_ || shuttingDown_ || window_ == nullptr) {
+    if (shuttingDown_ || window_ == nullptr) {
         return;
     }
-    menuOpen_ = true;
     ResetHover();
-
-    HMENU menu = CreatePopupMenu();
-    if (menu == nullptr) {
-        menuOpen_ = false;
-        return;
-    }
-    // "Exit" is English, so a leading left-to-right mark keeps it readable in
-    // the right-to-left menu instead of letting the label flip.
-    AppendMenuW(menu, MF_STRING | (StartupEntryEnabled() ? MF_CHECKED : MF_UNCHECKED),
-                kTrayStartupCommand, L"\u200EStart with Windows");
-    AppendMenuW(menu, MF_STRING, kTrayAboutCommand, L"\u200EAbout");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kTrayExitCommand, L"\u200EExit");
-
+    tooltip_.HideNow();
+    about_.Hide();
+    settingsWindow_.Hide();
     POINT cursor{};
     GetCursorPos(&cursor);
-    HWND previous = GetForegroundWindow();
-    SetForegroundWindow(window_);
-    const UINT command =
-        static_cast<UINT>(TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
-                                         cursor.x, cursor.y, 0, window_, nullptr));
-    DestroyMenu(menu);
-    PostMessageW(window_, WM_NULL, 0, 0);
-    if (previous != nullptr && previous != window_ && (IsWindow(previous) != 0)) {
-        SetForegroundWindow(previous);
-    }
+    trayMenu_.Show(window_, cursor);
+}
 
-    menuOpen_ = false;
-    if (command == kTrayStartupCommand) {
-        const bool enabled = !StartupEntryEnabled();
-        SetStartupEntry(enabled);
-        RememberStartAtLogon(enabled);
-    } else if (command == kTrayAboutCommand) {
-        ShowAbout();
-    } else if (command == kTrayExitCommand) {
-        Shutdown();
+void ClockApp::CardPlacement(RECT& anchor, RECT& monitor, UINT& dpi) {
+    const ClockPlacement& placement = PreferredPlacement();
+    anchor = placement.clock;
+    monitor = placement.monitor;
+    dpi = placement.dpi;
+    if (placement.valid) {
+        return;
     }
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    HMONITOR handle = MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (handle != nullptr && (GetMonitorInfoW(handle, &info) != 0)) {
+        monitor = info.rcMonitor;
+        anchor = RECT{
+            info.rcWork.right - 200,
+            info.rcWork.bottom - 40,
+            info.rcWork.right,
+            info.rcWork.bottom,
+        };
+    }
+    dpi = GetDpiForSystem();
 }
 
 void ClockApp::ShowAbout() {
     if (shuttingDown_ || window_ == nullptr) {
         return;
     }
+    aboutReturnToPopover_ = tooltip_.IsVisible();
     ResetHover();
-    // The About card is about to appear, so the popover must not be seen any
-    // longer: it leaves the screen at once instead of fading out behind it.
+    controller_.ResetHover();
     tooltip_.HideNow();
 
-    const ClockPlacement& placement = PreferredPlacement();
-    RECT anchor = placement.clock;
-    RECT monitor = placement.monitor;
-    UINT dpi = placement.dpi;
-    if (!placement.valid) {
-        POINT cursor{};
-        GetCursorPos(&cursor);
-        HMONITOR handle = MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY);
-        MONITORINFO info{};
-        info.cbSize = sizeof(info);
-        if (handle != nullptr && (GetMonitorInfoW(handle, &info) != 0)) {
-            monitor = info.rcMonitor;
-            anchor = RECT{
-                info.rcWork.right - 200,
-                info.rcWork.bottom - 40,
-                info.rcWork.right,
-                info.rcWork.bottom,
-            };
-        }
-        dpi = GetDpiForSystem();
+    RECT anchor{};
+    RECT monitor{};
+    UINT dpi = 96;
+    CardPlacement(anchor, monitor, dpi);
+    if (!about_.Show(window_, anchor, monitor, dpi)) {
+        log::Error(L"app: about window failed to show");
     }
-    about_.Show(window_, anchor, monitor, dpi);
+    UpdateHooks();
+    UpdatePollTimer();
 }
 
-}  // namespace segah
+void ClockApp::ShowSettings() {
+    if (shuttingDown_ || window_ == nullptr) {
+        return;
+    }
+    aboutReturnToPopover_ = tooltip_.IsVisible();
+    ResetHover();
+    controller_.ResetHover();
+    tooltip_.HideNow();
+
+    RECT anchor{};
+    RECT monitor{};
+    UINT dpi = 96;
+    CardPlacement(anchor, monitor, dpi);
+    settingsWindow_.SetSettings(settings_);
+    settingsWindow_.Show(window_, anchor, monitor, dpi);
+    UpdateHooks();
+    UpdatePollTimer();
+}
+
+void ClockApp::ApplySettingsChange() {
+    lastThemeTick_ = 0;
+    ResolveAndApplyTheme();
+}
+
+void ClockApp::ResolveAndApplyTheme() {
+    const ULONGLONG now = GetTickCount64();
+    if (now - lastThemeTick_ < 1000) {
+        return;
+    }
+    lastThemeTick_ = now;
+
+    ThemeId resolved = ThemeId::Light;
+    switch (settings_.theme) {
+        case ThemeMode::Light:
+            resolved = ThemeId::Light;
+            break;
+        case ThemeMode::Dark:
+            resolved = ThemeId::Dark;
+            break;
+        case ThemeMode::System:
+            resolved = SystemThemeIsLight() ? ThemeId::Light : ThemeId::Dark;
+            break;
+        case ThemeMode::SunriseSunset: {
+            const PrayerTimes times = calendar_.PrayerSnapshot();
+            SYSTEMTIME local{};
+            GetLocalTime(&local);
+            const int nowMinutes = local.wHour * 60 + local.wMinute;
+            if (times.valid && times.sunrise >= 0 && times.sunset >= 0 &&
+                nowMinutes >= times.sunrise && nowMinutes < times.sunset) {
+                resolved = ThemeId::Light;
+            } else if (times.valid && times.sunrise >= 0 && times.sunset >= 0) {
+                resolved = ThemeId::Dark;
+            } else {
+                resolved = SystemThemeIsLight() ? ThemeId::Light : ThemeId::Dark;
+            }
+            break;
+        }
+    }
+    if (resolved == themeId_) {
+        return;
+    }
+    themeId_ = resolved;
+    ApplyThemeToWindows();
+}
+
+PrayerAnnouncement ClockApp::ComputePrayerRow() const {
+    PrayerAnnouncement row{};
+    if (!settings_.prayerTimes) {
+        return row;
+    }
+    const PrayerTimes times = calendar_.PrayerSnapshot();
+    if (!times.valid) {
+        return row;
+    }
+    const int values[6] = {times.fajr,   times.sunrise, times.dhuhr,
+                           times.sunset, times.maghrib, times.midnight};
+    constexpr int kAnnounced[3] = {0, 2, 4};
+    SYSTEMTIME local{};
+    GetLocalTime(&local);
+    const int nowMinutes = local.wHour * 60 + local.wMinute;
+    int bestIndex = -1;
+    for (int i : kAnnounced) {
+        if (values[i] > nowMinutes && (bestIndex < 0 || values[i] < values[bestIndex])) {
+            bestIndex = i;
+        }
+    }
+    if (bestIndex < 0) {
+        const PrayerTimes next = calendar_.PrayerNextSnapshot();
+        if (!next.valid) {
+            return row;
+        }
+        const int nextValues[6] = {next.fajr,   next.sunrise, next.dhuhr,
+                                   next.sunset, next.maghrib, next.midnight};
+        int nextIndex = -1;
+        for (int i : kAnnounced) {
+            if (nextValues[i] < 0) {
+                continue;
+            }
+            if (nextIndex < 0 || nextValues[i] < nextValues[nextIndex]) {
+                nextIndex = i;
+            }
+        }
+        if (nextIndex < 0) {
+            return row;
+        }
+        row.visible = true;
+        row.icon = nextIndex;
+        row.text = FormatPrayerCountdown((24 * 60 - nowMinutes) + nextValues[nextIndex],
+                                         nextIndex, nextValues[nextIndex]);
+        return row;
+    }
+    row.visible = true;
+    row.icon = bestIndex;
+    row.text = FormatPrayerCountdown(values[bestIndex] - nowMinutes, bestIndex, values[bestIndex]);
+    return row;
+}
+
+void ClockApp::TriggerPrayerAnnouncement() {
+    RECT cardRect{};
+    if (about_.ScreenRect(cardRect) || settingsWindow_.ScreenRect(cardRect)) {
+        return;
+    }
+    const PrayerTimes times = calendar_.PrayerSnapshot();
+    if (!times.valid) {
+        return;
+    }
+    const int values[6] = {times.fajr,   times.sunrise, times.dhuhr,
+                           times.sunset, times.maghrib, times.midnight};
+    SYSTEMTIME local{};
+    GetLocalTime(&local);
+    const long long nowSeconds =
+        static_cast<long long>(local.wHour) * 3600 + local.wMinute * 60 + local.wSecond;
+    const std::wstring city =
+        settings_.cityName.empty() ? kDefaultCityName : settings_.cityName;
+
+    const auto fire = [&](int index, bool advance) {
+        std::wstring text;
+        if (advance) {
+            text = L"۲ دقیقه تا " + std::wstring(kPrayerNames[index]) + L" (" +
+                   FormatPrayerClock(values[index]) + L")";
+        } else {
+            text = std::wstring(kPrayerNames[index]) + L" به وقت " + city;
+        }
+        popoverContent_.prayer = PrayerAnnouncement{true, true, ToPersianDigits(text), index};
+        controller_.Announce(GetTickCount64() + 5000);
+        if (tooltip_.IsVisible()) {
+            tooltip_.UpdateContent(popoverContent_);
+            shownContent_ = popoverContent_;
+            tooltip_.NotifyPrayerAlert();
+        } else if (placement_.valid && tooltip_.Show(popoverContent_, placement_.clock,
+                                                     placement_.monitor, placement_.dpi)) {
+            shownContent_ = popoverContent_;
+            hasShownContent_ = true;
+            tooltip_.NotifyPrayerAlert();
+        }
+    };
+
+    if (!settings_.prayerTimes) {
+        return;
+    }
+    constexpr int kAnnounced[3] = {0, 2, 4};
+    for (int i : kAnnounced) {
+        if (values[i] < 0) {
+            continue;
+        }
+        const long long prayerSeconds = static_cast<long long>(values[i]) * 60;
+        const bool advanceDue = nowSeconds >= prayerSeconds - 120 && nowSeconds < prayerSeconds;
+        const bool atDue = nowSeconds >= prayerSeconds && nowSeconds < prayerSeconds + 120;
+        std::uint8_t& fired = prayerFired_[i];
+        if (advanceDue && (fired & 1) == 0) {
+            fired |= 1;
+            fire(i, true);
+            return;
+        }
+        if (atDue && (fired & 2) == 0) {
+            fired |= 2;
+            fire(i, false);
+            return;
+        }
+    }
+}
+
+void ClockApp::PrimePrayerTimes() {
+    if (!settings_.prayerTimes && settings_.theme != ThemeMode::SunriseSunset) {
+        return;
+    }
+    const Date today = LocalToday();
+    const std::wstring city =
+        settings_.cityName.empty() ? kDefaultCityName : settings_.cityName;
+    calendar_.RequestPrayerTimes(city, today, AddDays(today, 1));
+}
+
+void ClockApp::UpdatePrayerState() {
+    const Date gToday = LocalToday();
+    const std::wstring slug =
+        settings_.cityName.empty() ? kDefaultCityName : settings_.cityName;
+    const std::wstring key = slug + L"|" + std::to_wstring(gToday.year) + L"/" +
+                             std::to_wstring(gToday.month) + L"/" + std::to_wstring(gToday.day);
+    if (prayerDayKey_ != key) {
+        prayerDayKey_ = key;
+        std::fill(std::begin(prayerFired_), std::end(prayerFired_), std::uint8_t{0});
+    }
+
+    PrimePrayerTimes();
+
+    if (!settings_.prayerTimes) {
+        if (popoverContent_.prayer.visible) {
+            popoverContent_.prayer = PrayerAnnouncement{};
+        }
+        popoverContent_.prayerTimes = PrayerTimes{};
+        return;
+    }
+    popoverContent_.prayerTimes = calendar_.PrayerSnapshot();
+    TriggerPrayerAnnouncement();
+    if (controller_.AnnouncementActive() && popoverContent_.prayer.alert) {
+        return;
+    }
+    popoverContent_.prayer = ComputePrayerRow();
+}
+
+}

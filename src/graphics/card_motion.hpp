@@ -10,10 +10,6 @@
 
 namespace segah {
 
-// The fade/slide entrance and exit every card shares. It drives the opacity
-// of the composition effect group and the vertical offset of the visual with
-// the same cubic ease-out the popover and the About card always used; the
-// owning window only supplies the animation timer.
 class CardMotion {
 public:
     enum class Phase : std::uint8_t {
@@ -28,8 +24,6 @@ public:
     void Attach(IDCompositionDevice* device, IDCompositionVisual* visual,
                 IDCompositionEffectGroup* effects);
 
-    // direction is the sign applied to the slide offset: +1 slides downward,
-    // -1 upward, matching whether the card sits above or below its anchor.
     void BeginShow(int slideDistance, int direction, double durationMs = 125.0);
     void BeginHide(int startAlpha, int slideDistance, int direction, double durationMs = 85.0);
     void HideNow();
@@ -39,12 +33,8 @@ public:
     Phase phase() const { return phase_; }
     int alpha() const { return alpha_; }
 
-    // Re-applies the current opacity with a fresh offset (used when only the
-    // hover state changed and the card must not restart its animation).
     void ApplyFrame(int alpha, int offset);
 
-    // Advances the transition by the time elapsed since it began. Returns
-    // true on the tick that finishes it.
     bool Tick();
 
 private:
@@ -62,4 +52,4 @@ private:
     int alpha_ = 0;
 };
 
-}  // namespace segah
+}

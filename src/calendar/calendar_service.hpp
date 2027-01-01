@@ -1,6 +1,11 @@
 #pragma once
 
+#include <windows.h>
+
+#include <algorithm>
+
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -8,30 +13,43 @@
 
 namespace segah {
 
-// One of the day's events exactly as time.ir lists it, together with the
-// address of its own page on the site.
 struct Occasion {
     std::wstring text;
-    std::wstring url;
-    // True when the site's item carries the "__holiday" class, i.e. the day is
-    // an official holiday and this occasion is the reason.
+
     bool holiday = false;
 };
+
+inline void SortOccasions(std::vector<Occasion>& occasions) {
+    std::stable_sort(occasions.begin(), occasions.end(),
+                     [](const Occasion& a, const Occasion& b) {
+                         return a.holiday && !b.holiday;
+                     });
+}
 
 struct CalendarSnapshot {
     bool valid = false;
     Date jalali{};
     Date gregorian{};
     Date hijri{};
-    std::wstring jalaliMonthName;
-    std::wstring hijriMonthName;
     std::vector<Occasion> occasions;
     bool holiday = false;
 };
 
-// Scrapes https://www.time.ir/today on a worker thread for the three dates and
-// the day's events. The UI always stays responsive; when the request fails the
-// popover simply keeps the locally calculated Jalali and Gregorian dates.
+struct CityInfo {
+    int id = 0;
+    std::wstring name;
+};
+
+struct PrayerTimes {
+    bool valid = false;
+    int fajr = -1;
+    int sunrise = -1;
+    int dhuhr = -1;
+    int sunset = -1;
+    int maghrib = -1;
+    int midnight = -1;
+};
+
 class CalendarService {
 public:
     CalendarService();
@@ -40,18 +58,37 @@ public:
     CalendarService(const CalendarService&) = delete;
     CalendarService& operator=(const CalendarService&) = delete;
 
-    void Start();
-    void Stop();
     void RequestToday();
     CalendarSnapshot Snapshot() const;
 
-    // True while a request is queued or in flight, i.e. the UI may receive a
-    // snapshot change at any moment.
-    bool IsPending() const;
+    void RequestCities();
+    std::vector<CityInfo> Cities() const;
+
+    void RequestPrayerTimes(const std::wstring& cityName, const Date& gToday,
+                            const Date& gNextDate);
+
+    PrayerTimes PrayerSnapshot() const;
+
+    PrayerTimes PrayerNextSnapshot() const;
 
 private:
-    struct Impl;
-    std::unique_ptr<Impl> impl_;
+    mutable std::mutex mutex_;
+    CalendarSnapshot snapshot_;
+
+    Date todayKey_{};
+    ULONGLONG todayStamp_ = 0;
+    bool todayAttempted_ = false;
+
+    bool citiesRequested_ = false;
+    ULONGLONG citiesStamp_ = 0;
+    std::vector<CityInfo> cities_;
+
+    std::wstring prayerSlug_;
+    Date prayerDate_{};
+    Date prayerNextDate_{};
+    ULONGLONG prayerTryTick_ = 0;
+    PrayerTimes prayer_;
+    PrayerTimes prayerNext_;
 };
 
-}  // namespace segah
+}
