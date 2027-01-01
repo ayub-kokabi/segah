@@ -4,8 +4,11 @@
 
 
 
+<div align="center">
+
 https://github.com/user-attachments/assets/ab0560b2-77bf-4aeb-ad0f-1831fbae6cba
 
+</div>
 
 
 سازگار با **ویندوز ۱۰ (نسخهٔ 1809) و بالاتر**.
